@@ -109,6 +109,7 @@ pub enum DocBlock {
     },
     DisplayMath(MathNode),
     HorizontalRule,
+    PageBreak,
     TocPlaceholder,
 }
 
@@ -128,6 +129,8 @@ pub struct ParsedDocument {
 
 pub fn parse_markdown(input: &str) -> ParsedDocument {
     let (frontmatter, body) = extract_frontmatter(input);
+    let pb_preprocessed = preprocess_page_break_html(body);
+    let (preprocessed, emphasis_sentinel) = preprocess_cjk_emphasis(&pb_preprocessed);
 
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
@@ -136,10 +139,10 @@ pub fn parse_markdown(input: &str) -> ParsedDocument {
     opts.insert(Options::ENABLE_TASKLISTS);
     opts.insert(Options::ENABLE_MATH);
 
-    let parser = Parser::new_ext(body, opts);
+    let parser = Parser::new_ext(&preprocessed, opts);
     let events: Vec<Event> = parser.collect();
 
-    let mut builder = AstBuilder::new();
+    let mut builder = AstBuilder::new(emphasis_sentinel);
     builder.process_events(&events);
 
     ParsedDocument {
@@ -154,6 +157,7 @@ enum Container {
     Heading { level: u8, spans: Vec<InlineSpan> },
     Paragraph { spans: Vec<InlineSpan> },
     CodeBlock { lang: Option<String>, code: String },
+    HtmlBlock { raw: String },
     BlockQuote { blocks: Vec<DocBlock> },
     List { ordered: Option<u64>, items: Vec<ListItem> },
     Item {
@@ -178,16 +182,18 @@ struct AstBuilder {
     flags: InlineFlags,
     footnote_numbers: HashMap<String, usize>,
     footnotes: Vec<FootnoteDef>,
+    emphasis_sentinel: Option<char>,
 }
 
 impl AstBuilder {
-    fn new() -> Self {
+    fn new(emphasis_sentinel: Option<char>) -> Self {
         Self {
             root_blocks: Vec::new(),
             stack: vec![Container::Root],
             flags: InlineFlags::default(),
             footnote_numbers: HashMap::new(),
             footnotes: Vec::new(),
+            emphasis_sentinel,
         }
     }
 
@@ -225,6 +231,14 @@ impl AstBuilder {
                 Event::SoftBreak => self.push_inline(InlineSpan::SoftBreak),
                 Event::HardBreak => self.push_inline(InlineSpan::HardBreak),
                 Event::Rule => self.push_block(DocBlock::HorizontalRule),
+                Event::Html(html) => {
+                    if let Some(Container::HtmlBlock { raw }) = self.stack.last_mut() {
+                        raw.push_str(html);
+                    } else {
+                        self.handle_html_fragment(html);
+                    }
+                }
+                Event::InlineHtml(html) => self.handle_inline_html(html),
                 Event::FootnoteReference(label) => {
                     let num = self.get_or_assign_footnote(label);
                     self.push_inline(InlineSpan::FootnoteRef {
@@ -244,7 +258,6 @@ impl AstBuilder {
                         }
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -288,6 +301,9 @@ impl AstBuilder {
                     lang,
                     code: String::new(),
                 });
+            }
+            Tag::HtmlBlock => {
+                self.stack.push(Container::HtmlBlock { raw: String::new() });
             }
             Tag::List(ordered) => {
                 self.stack.push(Container::List {
@@ -348,7 +364,11 @@ impl AstBuilder {
             Tag::Emphasis => self.flags.italic = true,
             Tag::Strikethrough => self.flags.strikethrough = true,
             Tag::Link { dest_url, .. } => {
-                self.flags.link_url = Some(dest_url.to_string());
+                let url = match self.emphasis_sentinel {
+                    Some(s) if dest_url.contains(s) => dest_url.replace(s, ""),
+                    _ => dest_url.to_string(),
+                };
+                self.flags.link_url = Some(url);
             }
             _ => {}
         }
@@ -362,8 +382,14 @@ impl AstBuilder {
             TagEnd::Link => self.flags.link_url = None,
             TagEnd::Paragraph => {
                 if let Some(Container::Paragraph { spans }) = self.stack.pop() {
+                    if spans.is_empty() {
+                        return;
+                    }
                     let joined: String = spans.iter().map(|s| s.plain_text()).collect();
                     let trimmed = joined.trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
                     if trimmed.eq_ignore_ascii_case("[toc]")
                         || trimmed.eq_ignore_ascii_case("[[toc]]")
                     {
@@ -422,6 +448,11 @@ impl AstBuilder {
                             code: code.trim_end_matches(&['\r', '\n'][..]).to_string(),
                         });
                     }
+                }
+            }
+            TagEnd::HtmlBlock => {
+                if let Some(Container::HtmlBlock { raw }) = self.stack.pop() {
+                    self.handle_html_fragment(&raw);
                 }
             }
             TagEnd::BlockQuote(_) => {
@@ -518,8 +549,20 @@ impl AstBuilder {
             return;
         }
 
+        let cleaned_owned: String;
+        let cleaned: &str = match self.emphasis_sentinel {
+            Some(sentinel) if raw_text.contains(sentinel) => {
+                cleaned_owned = raw_text.replace(sentinel, "");
+                &cleaned_owned
+            }
+            _ => raw_text,
+        };
+        if cleaned.is_empty() {
+            return;
+        }
+
         // Parse `==highlight==` inline syntax inside normal text
-        let mut rest = raw_text;
+        let mut rest = cleaned;
         while let Some(start_idx) = rest.find("==") {
             let before = &rest[..start_idx];
             if !before.is_empty() {
@@ -555,6 +598,79 @@ impl AstBuilder {
                 text: rest.to_string(),
                 flags: self.flags.clone(),
             });
+        }
+    }
+
+    fn handle_html_fragment(&mut self, raw: &str) {
+        let info = parse_html_page_break(raw);
+        if !info.before && !info.after {
+            return;
+        }
+
+        let mut inner_text = extract_html_inner_text(raw);
+        if let Some(sentinel) = self.emphasis_sentinel {
+            if inner_text.contains(sentinel) {
+                inner_text = inner_text.replace(sentinel, "");
+            }
+        }
+        let has_inner = !inner_text.is_empty();
+
+        if info.before {
+            self.push_block(DocBlock::PageBreak);
+        }
+        if has_inner {
+            self.push_block(DocBlock::Paragraph(vec![InlineSpan::Text {
+                text: inner_text,
+                flags: InlineFlags::default(),
+            }]));
+        }
+        if info.after && (has_inner || !info.before) {
+            self.push_block(DocBlock::PageBreak);
+        }
+    }
+
+    fn handle_inline_html(&mut self, html: &str) {
+        let info = parse_html_page_break(html);
+        if !info.before && !info.after {
+            return;
+        }
+
+        if matches!(self.stack.last(), Some(Container::Paragraph { .. })) {
+            if let Some(Container::Paragraph { spans }) = self.stack.pop() {
+                let has_content = spans
+                    .iter()
+                    .any(|s| !s.plain_text().trim().is_empty());
+                if has_content {
+                    match self.stack.last_mut() {
+                        Some(Container::Item {
+                            spans: item_spans,
+                            sub_blocks,
+                            ..
+                        }) => {
+                            if item_spans.is_empty() && sub_blocks.is_empty() {
+                                *item_spans = spans;
+                            } else {
+                                sub_blocks.push(DocBlock::Paragraph(spans));
+                            }
+                        }
+                        Some(Container::FootnoteDefinition {
+                            spans: fn_spans, ..
+                        }) => {
+                            if !fn_spans.is_empty() {
+                                fn_spans.push(InlineSpan::SoftBreak);
+                            }
+                            fn_spans.extend(spans);
+                        }
+                        _ => {
+                            self.push_block(DocBlock::Paragraph(spans));
+                        }
+                    }
+                }
+                self.push_block(DocBlock::PageBreak);
+                self.stack.push(Container::Paragraph { spans: Vec::new() });
+            }
+        } else {
+            self.push_block(DocBlock::PageBreak);
         }
     }
 
@@ -636,4 +752,855 @@ fn convert_blockquote_or_callout(mut blocks: Vec<DocBlock>) -> DocBlock {
     }
 
     DocBlock::BlockQuote(blocks)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HtmlPageBreakInfo {
+    before: bool,
+    after: bool,
+}
+
+fn is_page_break_css_value(raw_val: &str) -> bool {
+    let mut v = raw_val.trim().to_ascii_lowercase();
+    if let Some(stripped) = v.strip_suffix("!important") {
+        v = stripped.trim().to_string();
+    }
+    matches!(
+        v.as_str(),
+        "always" | "page" | "left" | "right" | "recto" | "verso"
+    )
+}
+
+fn parse_open_tag(s: &str) -> Option<(&str, &str, usize, bool)> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'<' {
+        return None;
+    }
+    if !bytes[1].is_ascii_alphabetic() {
+        return None;
+    }
+
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    let tag_name = &s[1..i];
+    if i < bytes.len()
+        && !bytes[i].is_ascii_whitespace()
+        && bytes[i] != b'>'
+        && bytes[i] != b'/'
+    {
+        return None;
+    }
+
+    let attrs_start = i;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            let raw_attrs = &s[attrs_start..i];
+            let trimmed_attrs = raw_attrs.trim_end();
+            let (attrs, self_closing) = if let Some(without_slash) = trimmed_attrs.strip_suffix('/')
+            {
+                (without_slash, true)
+            } else {
+                (trimmed_attrs, false)
+            };
+            return Some((tag_name, attrs, i + 1, self_closing));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_html_attr(attrs: &str, target_name: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let attr_name = &attrs[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+
+        let value = if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < len && bytes[i] != q {
+                    i += 1;
+                }
+                let v = &attrs[val_start..i];
+                if i < len {
+                    i += 1;
+                }
+                Some(v)
+            } else {
+                let val_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                Some(&attrs[val_start..i])
+            }
+        } else {
+            None
+        };
+
+        if attr_name.eq_ignore_ascii_case(target_name) {
+            return value.map(|v| v.to_string());
+        }
+    }
+    None
+}
+
+fn parse_html_page_break(raw: &str) -> HtmlPageBreakInfo {
+    let trimmed = raw.trim_start();
+    let Some((_, attrs, _, _)) = parse_open_tag(trimmed) else {
+        return HtmlPageBreakInfo::default();
+    };
+
+    let mut info = HtmlPageBreakInfo::default();
+    let mut saw_explicit_break_style = false;
+
+    if let Some(style) = extract_html_attr(attrs, "style") {
+        for decl in style.split(';') {
+            let Some((prop, val)) = decl.split_once(':') else {
+                continue;
+            };
+            match prop.trim().to_ascii_lowercase().as_str() {
+                "page-break-before" | "break-before" => {
+                    saw_explicit_break_style = true;
+                    if is_page_break_css_value(val) {
+                        info.before = true;
+                    }
+                }
+                "page-break-after" | "break-after" => {
+                    saw_explicit_break_style = true;
+                    if is_page_break_css_value(val) {
+                        info.after = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !saw_explicit_break_style {
+        if let Some(class_val) = extract_html_attr(attrs, "class") {
+            let has_pb_class = class_val.split_ascii_whitespace().any(|tok| {
+                tok.eq_ignore_ascii_case("page-break") || tok.eq_ignore_ascii_case("pagebreak")
+            });
+            if has_pb_class {
+                info.before = true;
+            }
+        }
+    }
+
+    info
+}
+
+fn extract_html_inner_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((tag_name, _, open_end, self_closing)) = parse_open_tag(trimmed) else {
+        return String::new();
+    };
+    if self_closing
+        || tag_name.eq_ignore_ascii_case("br")
+        || tag_name.eq_ignore_ascii_case("hr")
+    {
+        return String::new();
+    }
+
+    let rest = &trimmed[open_end..];
+    // Strip matching closing tag at the end if present
+    let inner = if let Some(close_pos) = rest.rfind("</") {
+        let tail = rest[close_pos + 2..].trim();
+        if tail
+            .strip_suffix('>')
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case(tag_name))
+        {
+            &rest[..close_pos]
+        } else {
+            rest
+        }
+    } else {
+        rest
+    };
+
+    // Strip any nested HTML tags and normalize whitespace
+    let mut plain = String::with_capacity(inner.len());
+    let mut in_tag = false;
+    for ch in inner.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => plain.push(ch),
+            _ => {}
+        }
+    }
+    plain.trim().to_string()
+}
+
+fn is_matching_close_tag_line(trimmed: &str, tag_name: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("</") else {
+        return false;
+    };
+    let Some(inner) = rest.strip_suffix('>') else {
+        return false;
+    };
+    inner.trim().eq_ignore_ascii_case(tag_name)
+}
+
+enum StandalonePbLine<'a> {
+    Complete,
+    OpenOnly(&'a str),
+}
+
+fn classify_standalone_page_break_line(trimmed: &str) -> Option<StandalonePbLine<'_>> {
+    let (tag_name, _, open_end, self_closing) = parse_open_tag(trimmed)?;
+    let info = parse_html_page_break(trimmed);
+    if !info.before && !info.after {
+        return None;
+    }
+
+    let rest = trimmed[open_end..].trim();
+    if self_closing
+        || tag_name.eq_ignore_ascii_case("br")
+        || tag_name.eq_ignore_ascii_case("hr")
+    {
+        if rest.is_empty() {
+            return Some(StandalonePbLine::Complete);
+        }
+        return None;
+    }
+
+    if rest.is_empty() {
+        return Some(StandalonePbLine::OpenOnly(tag_name));
+    }
+    if is_matching_close_tag_line(rest, tag_name) {
+        return Some(StandalonePbLine::Complete);
+    }
+    None
+}
+
+fn detect_fence_open(line: &str) -> Option<(char, usize)> {
+    let bytes = line.as_bytes();
+    let mut spaces = 0;
+    while spaces < bytes.len() && bytes[spaces] == b' ' {
+        spaces += 1;
+    }
+    if spaces > 3 || spaces >= bytes.len() {
+        return None;
+    }
+    let ch = bytes[spaces] as char;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let mut count = 0;
+    while spaces + count < bytes.len() && bytes[spaces + count] as char == ch {
+        count += 1;
+    }
+    if count < 3 {
+        return None;
+    }
+    if ch == '`' && line[spaces + count..].contains('`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+fn is_fence_close(line: &str, ch: char, min_len: usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut spaces = 0;
+    while spaces < bytes.len() && bytes[spaces] == b' ' {
+        spaces += 1;
+    }
+    if spaces > 3 || spaces >= bytes.len() {
+        return false;
+    }
+    let mut count = 0;
+    while spaces + count < bytes.len() && bytes[spaces + count] as char == ch {
+        count += 1;
+    }
+    count >= min_len && line[spaces + count..].trim().is_empty()
+}
+
+fn is_indented_code_line(line: &str) -> bool {
+    line.starts_with('\t') || line.starts_with("    ")
+}
+
+/// Ensures standalone HTML page-break tags are surrounded by blank lines so CommonMark's
+/// Type 6 HTML block rule does not swallow subsequent Markdown lines (such as headings or paragraphs).
+fn preprocess_page_break_html(body: &str) -> String {
+    let lines: Vec<&str> = body
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut out = String::with_capacity(body.len() + 32);
+    let mut fence: Option<(char, usize)> = None;
+    let mut prev_was_blank = true;
+
+    let mut idx = 0;
+    while idx < lines.len() {
+        let line = lines[idx];
+
+        if let Some((fch, flen)) = fence {
+            out.push_str(line);
+            out.push('\n');
+            if is_fence_close(line, fch, flen) {
+                fence = None;
+            }
+            prev_was_blank = false;
+            idx += 1;
+            continue;
+        }
+
+        if let Some(f) = detect_fence_open(line) {
+            fence = Some(f);
+            out.push_str(line);
+            out.push('\n');
+            prev_was_blank = false;
+            idx += 1;
+            continue;
+        }
+
+        if !is_indented_code_line(line) {
+            let trimmed = line.trim();
+            match classify_standalone_page_break_line(trimmed) {
+                Some(StandalonePbLine::Complete) => {
+                    if !prev_was_blank {
+                        out.push('\n');
+                    }
+                    out.push_str(line);
+                    out.push('\n');
+                    if idx + 1 < lines.len() && !lines[idx + 1].trim().is_empty() {
+                        out.push('\n');
+                        prev_was_blank = true;
+                    } else {
+                        prev_was_blank = false;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                Some(StandalonePbLine::OpenOnly(tag_name))
+                    if idx + 1 < lines.len()
+                        && is_matching_close_tag_line(lines[idx + 1].trim(), tag_name) =>
+                {
+                    if !prev_was_blank {
+                        out.push('\n');
+                    }
+                    out.push_str(line);
+                    out.push('\n');
+                    out.push_str(lines[idx + 1]);
+                    out.push('\n');
+                    if idx + 2 < lines.len() && !lines[idx + 2].trim().is_empty() {
+                        out.push('\n');
+                        prev_was_blank = true;
+                    } else {
+                        prev_was_blank = false;
+                    }
+                    idx += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        out.push_str(line);
+        out.push('\n');
+        prev_was_blank = line.trim().is_empty();
+        idx += 1;
+    }
+
+    out
+}
+
+fn is_commonmark_punct_or_symbol(c: char) -> bool {
+    if c.is_ascii_punctuation() {
+        return true;
+    }
+    let u = c as u32;
+    matches!(
+        u,
+        // Latin-1 punctuation & symbols
+        0x00A1..=0x00BF
+        // General punctuation (excluding space/format controls below 0x2010)
+        | 0x2010..=0x206F
+        // Currency, arrows, math, technical, geometric, dingbats, misc symbols
+        | 0x20A0..=0x20CF
+        | 0x2190..=0x27BF
+        | 0x2900..=0x2BFF
+        // CJK symbols and punctuation (excluding U+3000 space and U+3005..=U+3007 letters/numbers)
+        | 0x3001..=0x3004
+        | 0x3008..=0x3020
+        | 0x3030
+        | 0x3036..=0x3037
+        | 0x303D..=0x303F
+        // Katakana punctuation (゠ and ・)
+        | 0x30A0
+        | 0x30FB
+        // Vertical forms & CJK compatibility forms
+        | 0xFE10..=0xFE1F
+        | 0xFE30..=0xFE6F
+        // Halfwidth and fullwidth punctuation/symbols
+        | 0xFF01..=0xFF0F
+        | 0xFF1A..=0xFF20
+        | 0xFF3B..=0xFF40
+        | 0xFF5B..=0xFF65
+        | 0xFFE0..=0xFFEE
+        // Emoji & pictographs
+        | 0x1F300..=0x1FAFF
+    )
+}
+
+/// Inserts a temporary Unicode Zs sentinel space around `*`/`~~` emphasis delimiters when
+/// non-whitespace non-punctuation characters (such as Japanese text) directly touch
+/// punctuation-bounded emphasis like `あと**【】**が` or `**【重要】**です`.
+/// The sentinel is stripped again when AST text nodes are constructed.
+fn preprocess_cjk_emphasis(input: &str) -> (String, Option<char>) {
+    const CANDIDATES: [char; 5] = ['\u{2006}', '\u{2005}', '\u{2004}', '\u{200A}', '\u{205F}'];
+    let Some(sentinel) = CANDIDATES.into_iter().find(|&c| !input.contains(c)) else {
+        return (input.to_string(), None);
+    };
+
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut inserted = false;
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_display_math = false;
+
+    for (line_idx, raw_line) in input.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+
+        if let Some((fch, flen)) = fence {
+            out.push_str(line);
+            if is_fence_close(line, fch, flen) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(f) = detect_fence_open(line) {
+            fence = Some(f);
+            out.push_str(line);
+            continue;
+        }
+        if trimmed == "$$" {
+            in_display_math = !in_display_math;
+            out.push_str(line);
+            continue;
+        }
+        if in_display_math || is_indented_code_line(line) {
+            out.push_str(line);
+            continue;
+        }
+
+        if preprocess_cjk_emphasis_line(line, sentinel, &mut out) {
+            inserted = true;
+        }
+    }
+
+    if inserted {
+        (out, Some(sentinel))
+    } else {
+        (input.to_string(), None)
+    }
+}
+
+fn preprocess_cjk_emphasis_line(line: &str, sentinel: char, out: &mut String) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut inserted = false;
+
+    while i < len {
+        let ch = chars[i];
+
+        // 1. Backslash escape
+        if ch == '\\' && i + 1 < len {
+            out.push(ch);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+
+        // 2. Inline code span (`...`)
+        if ch == '`' {
+            let mut ticks = 0;
+            while i + ticks < len && chars[i + ticks] == '`' {
+                ticks += 1;
+            }
+            if let Some(close_pos) = find_closing_ticks(&chars, i + ticks, ticks) {
+                for &c in &chars[i..close_pos + ticks] {
+                    out.push(c);
+                }
+                i = close_pos + ticks;
+                continue;
+            }
+            for _ in 0..ticks {
+                out.push('`');
+            }
+            i += ticks;
+            continue;
+        }
+
+        // 3. Inline / display math ($...$ or $$...$$)
+        if ch == '$' {
+            let delim_len = if i + 1 < len && chars[i + 1] == '$' {
+                2
+            } else {
+                1
+            };
+            if let Some(close_pos) = find_closing_dollars(&chars, i + delim_len, delim_len) {
+                for &c in &chars[i..close_pos + delim_len] {
+                    out.push(c);
+                }
+                i = close_pos + delim_len;
+                continue;
+            }
+            for _ in 0..delim_len {
+                out.push('$');
+            }
+            i += delim_len;
+            continue;
+        }
+
+        // 4. HTML tag (<tag ...> or </tag> or <!-- ... -->)
+        if ch == '<'
+            && i + 1 < len
+            && (chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '/' || chars[i + 1] == '!')
+        {
+            if let Some(end_gt) = find_html_tag_end(&chars, i) {
+                for &c in &chars[i..=end_gt] {
+                    out.push(c);
+                }
+                i = end_gt + 1;
+                continue;
+            }
+        }
+
+        // 5. Markdown link destination ](...)
+        if ch == ']' && i + 1 < len && chars[i + 1] == '(' {
+            if let Some(close_paren) = find_closing_paren(&chars, i + 2) {
+                for &c in &chars[i..=close_paren] {
+                    out.push(c);
+                }
+                i = close_paren + 1;
+                continue;
+            }
+        }
+
+        // 6. Emphasis delimiters: `*`, `**`, `***`, or `~~`
+        if ch == '*' || ch == '~' {
+            let mut run = 0;
+            while i + run < len && chars[i + run] == ch {
+                run += 1;
+            }
+            let valid_delim = (ch == '*' && (1..=3).contains(&run)) || (ch == '~' && run == 2);
+            if valid_delim {
+                let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+                let next = if i + run < len {
+                    Some(chars[i + run])
+                } else {
+                    None
+                };
+
+                let prev_is_word = prev.is_some_and(|p| {
+                    !p.is_whitespace() && !is_commonmark_punct_or_symbol(p)
+                });
+                let next_is_punct = next.is_some_and(|n| {
+                    n != ch && is_commonmark_punct_or_symbol(n)
+                });
+                let prev_is_punct = prev.is_some_and(|p| {
+                    p != ch && is_commonmark_punct_or_symbol(p)
+                });
+                let next_is_word = next.is_some_and(|n| {
+                    !n.is_whitespace() && !is_commonmark_punct_or_symbol(n)
+                });
+
+                if prev_is_word && next_is_punct {
+                    out.push(sentinel);
+                    inserted = true;
+                }
+                for _ in 0..run {
+                    out.push(ch);
+                }
+                if prev_is_punct && next_is_word {
+                    out.push(sentinel);
+                    inserted = true;
+                }
+                i += run;
+                continue;
+            }
+
+            for _ in 0..run {
+                out.push(ch);
+            }
+            i += run;
+            continue;
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+
+    inserted
+}
+
+fn find_closing_ticks(chars: &[char], start: usize, ticks: usize) -> Option<usize> {
+    let mut i = start;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            let mut run = 0;
+            while i + run < chars.len() && chars[i + run] == '`' {
+                run += 1;
+            }
+            if run == ticks {
+                return Some(i);
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn find_closing_dollars(chars: &[char], start: usize, delim_len: usize) -> Option<usize> {
+    let mut i = start;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if chars[i] == '$' {
+            if delim_len == 2 {
+                if i + 1 < chars.len() && chars[i + 1] == '$' {
+                    return Some(i);
+                }
+            } else {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_html_tag_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == '>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_paren(chars: &[char], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut depth = 1usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i += 2;
+                continue;
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_bold_texts(spans: &[InlineSpan]) -> Vec<String> {
+        spans
+            .iter()
+            .filter_map(|s| match s {
+                InlineSpan::Text { text, flags } if flags.bold => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn collect_all_text(spans: &[InlineSpan]) -> String {
+        spans.iter().map(|s| s.plain_text()).collect()
+    }
+
+    #[test]
+    fn test_html_page_break_basic_and_variants() {
+        let md = "1ページ目\n\n<div style=\"page-break-before:always\"></div>\n\n2ページ目";
+        let doc = parse_markdown(md);
+        assert_eq!(doc.blocks.len(), 3);
+        assert!(matches!(doc.blocks[0], DocBlock::Paragraph(_)));
+        assert!(matches!(doc.blocks[1], DocBlock::PageBreak));
+        assert!(matches!(doc.blocks[2], DocBlock::Paragraph(_)));
+
+        // Without blank lines around the div tag (must not swallow following heading/paragraph)
+        let md_no_blank = "1ページ目\n<div style=\"page-break-before: always;\"></div>\n# 2ページ目の見出し\n本文";
+        let doc_no_blank = parse_markdown(md_no_blank);
+        assert_eq!(doc_no_blank.blocks.len(), 4);
+        assert!(matches!(doc_no_blank.blocks[0], DocBlock::Paragraph(_)));
+        assert!(matches!(doc_no_blank.blocks[1], DocBlock::PageBreak));
+        assert!(matches!(
+            doc_no_blank.blocks[2],
+            DocBlock::Heading { level: 1, .. }
+        ));
+        assert!(matches!(doc_no_blank.blocks[3], DocBlock::Paragraph(_)));
+
+        // Multiline div, page-break-after, break-before: page, self-closing, single quotes
+        let md_variants = concat!(
+            "A\n",
+            "<div style='break-before: page;'>\n",
+            "</div>\n",
+            "B\n",
+            "<div style=\"page-break-after: always !important;\" />\n",
+            "C\n",
+            "<div style=\"page-break-before: avoid;\"></div>\n",
+            "D\n"
+        );
+        let doc_v = parse_markdown(md_variants);
+        let pb_count = doc_v
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, DocBlock::PageBreak))
+            .count();
+        assert_eq!(pb_count, 2);
+    }
+
+    #[test]
+    fn test_html_page_break_inline_and_code_safety() {
+        // Inline HTML inside paragraph splits into paragraph + page break + paragraph
+        let md_inline = "前の文<div style=\"page-break-before:always\"></div>後の文";
+        let doc_inline = parse_markdown(md_inline);
+        assert_eq!(doc_inline.blocks.len(), 3);
+        assert!(matches!(doc_inline.blocks[1], DocBlock::PageBreak));
+
+        // Must NOT trigger inside fenced code block or inline code
+        let md_code = "改ページは `<div style=\"page-break-before:always\"></div>` です。\n\n```html\n<div style=\"page-break-before:always\"></div>\n```\n";
+        let doc_code = parse_markdown(md_code);
+        assert!(!doc_code
+            .blocks
+            .iter()
+            .any(|b| matches!(b, DocBlock::PageBreak)));
+    }
+
+    #[test]
+    fn test_cjk_punctuation_emphasis_bold_brackets() {
+        // Exact reported case
+        let doc = parse_markdown("あと**【】**が装飾されずそのまま表示されてる");
+        assert_eq!(doc.blocks.len(), 1);
+        let DocBlock::Paragraph(spans) = &doc.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(collect_bold_texts(spans), vec!["【】"]);
+        assert_eq!(
+            collect_all_text(spans),
+            "あと【】が装飾されずそのまま表示されてる"
+        );
+
+        // Standalone **【】**
+        let doc_solo = parse_markdown("**【】**");
+        let DocBlock::Paragraph(spans_solo) = &doc_solo.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(collect_bold_texts(spans_solo), vec!["【】"]);
+
+        // Multiple bracketed bold phrases on the same line (prevents CommonMark inverted-bold bug)
+        let doc_multi =
+            parse_markdown("これは**【重要】**です。また**【注意】**も確認してください。");
+        let DocBlock::Paragraph(spans_multi) = &doc_multi.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(collect_bold_texts(spans_multi), vec!["【重要】", "【注意】"]);
+        assert_eq!(
+            collect_all_text(spans_multi),
+            "これは【重要】です。また【注意】も確認してください。"
+        );
+
+        // Bold+italic, italic, strikethrough with Japanese brackets
+        let doc_mix =
+            parse_markdown("あと***【超重要】***と*（補足）*と~~「旧仕様」~~です");
+        let DocBlock::Paragraph(spans_mix) = &doc_mix.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(spans_mix.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, flags } if text == "【超重要】" && flags.bold && flags.italic
+        )));
+        assert!(spans_mix.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, flags } if text == "（補足）" && !flags.bold && flags.italic
+        )));
+        assert!(spans_mix.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, flags } if text == "「旧仕様」" && flags.strikethrough
+        )));
+
+        // Escaped asterisks and inline code must stay literal
+        let doc_esc = parse_markdown(r"あと\*\*【】\*\*と `あと**【】**が` です");
+        let DocBlock::Paragraph(spans_esc) = &doc_esc.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(collect_bold_texts(spans_esc).is_empty());
+        assert!(collect_all_text(spans_esc).contains("あと**【】**と"));
+
+        // Additional CJK punctuation/context edge cases (々, ・, nested quotes, headings, lists)
+        let doc_edge = parse_markdown("人々**【重要】**とテスト**・項目・**ですと「**【二重】**」");
+        let DocBlock::Paragraph(spans_edge) = &doc_edge.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            collect_bold_texts(spans_edge),
+            vec!["【重要】", "・項目・", "【二重】"]
+        );
+    }
 }

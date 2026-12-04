@@ -36,6 +36,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.2.1" date="2026-12-04">
+      <description>
+        <p>Fixed HTML page-break tags (such as &lt;div style="page-break-before:always"&gt;&lt;/div&gt;) and Japanese punctuation-adjacent emphasis (such as **【】**).</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-11-17">
       <description>
         <p>Improved YAML frontmatter header card layout, added H2 page break option, and updated default emphasis and code styles.</p>

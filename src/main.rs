@@ -155,4 +155,21 @@ mod tests {
         assert!(pdf_bytes.starts_with(b"%PDF-"));
         assert!(pdf_bytes.len() > 1000);
     }
+
+    #[test]
+    fn test_page_break_div_and_cjk_bold_layout_and_html() {
+        let md = "1ページ目の本文\n\n<div style=\"page-break-before:always\"></div>\n\n2ページ目の**【重要】**テストとあと**【】**が装飾される確認";
+        let parsed = markdown::parse_markdown(md);
+        let theme = config::ThemeConfig::default();
+
+        let html = renderer::export_html_string(&parsed, &theme);
+        assert!(html.contains(r#"<div class="page-break"></div>"#));
+        assert!(html.contains("<strong>【重要】</strong>"));
+        assert!(html.contains("<strong>【】</strong>"));
+        assert!(!html.contains("**【】**"));
+
+        let mut fonts = renderer::FontSystem::new();
+        let layout = renderer::layout_document(&parsed, &theme, &mut fonts);
+        assert_eq!(layout.pages.len(), 2);
+    }
 }

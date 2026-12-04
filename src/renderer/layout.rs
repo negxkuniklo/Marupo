@@ -166,6 +166,9 @@ fn run_layout_pass(
                 ctx.has_body_content = true;
             }
             DocBlock::TocPlaceholder => {}
+            DocBlock::PageBreak => {
+                ctx.prev_top_heading_level = None;
+            }
             _ => {
                 ctx.prev_top_heading_level = None;
                 ctx.has_body_content = true;
@@ -1421,6 +1424,11 @@ impl<'a> LayoutContext<'a> {
                 });
                 self.cursor_y += 6.0 + self.theme.paragraph_spacing * 0.6;
             }
+            DocBlock::PageBreak => {
+                if self.cursor_y > self.margin_top + 1.0 {
+                    self.new_page();
+                }
+            }
         }
     }
 
@@ -2080,6 +2088,7 @@ impl<'a> LayoutContext<'a> {
                         .sum();
                     h += lh + self.theme.paragraph_spacing * 0.5;
                 }
+                DocBlock::PageBreak => {}
                 _ => {
                     h += self.theme.base_font_size * 2.2;
                 }

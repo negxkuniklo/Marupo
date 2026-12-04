@@ -214,6 +214,13 @@ fn generate_preview_matching_css(
       border-top: 1px solid {table_border};
       margin: 14pt 0;
     }}
+    .page-break {{
+      page-break-before: always;
+      break-before: page;
+      height: 0;
+      margin: 0;
+      padding: 0;
+    }}
     /* Frontmatter Header Card */
     .fm-card {{
       background-color: {code_bg};
@@ -801,6 +808,9 @@ fn render_block_html(
         }
         DocBlock::HorizontalRule => {
             let _ = writeln!(out, "    <hr>");
+        }
+        DocBlock::PageBreak => {
+            let _ = writeln!(out, r#"    <div class="page-break"></div>"#);
         }
     }
 }
