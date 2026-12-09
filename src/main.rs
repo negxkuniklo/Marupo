@@ -15,6 +15,9 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
+        #[cfg(feature = "bundled-fonts")]
+        println!("Marupo {} (bundled-fonts)", env!("CARGO_PKG_VERSION"));
+        #[cfg(not(feature = "bundled-fonts"))]
         println!("Marupo {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }

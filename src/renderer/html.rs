@@ -159,7 +159,7 @@ fn generate_preview_matching_css(
       margin: 0;
       padding: 0;
       background-color: {page_bg};
-      font-family: "{body_font}", "Yu Gothic", "Meiryo", "Noto Sans CJK JP", "Noto Sans JP", "Hiragino Sans", sans-serif;
+      font-family: "{body_font}", "Gen Interface JP", "Yu Gothic", "Meiryo", "Noto Sans CJK JP", "Noto Sans JP", "Hiragino Sans", sans-serif;
       font-size: {base_size:.2}pt;
       line-height: {line_height:.2};
       color: {text_color};
@@ -202,7 +202,7 @@ fn generate_preview_matching_css(
     mark {{ {highlight_css} }}
     del, s {{ text-decoration: line-through; }}
     code.inline-code {{
-      font-family: "{code_font}", Consolas, "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", monospace;
+      font-family: "{code_font}", "NOTONOTO", Consolas, "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", monospace;
       {code_css}
     }}
     a {{
@@ -318,7 +318,7 @@ fn generate_preview_matching_css(
       background-color: {th_bg};
       border-bottom: 1px solid {code_border};
       padding: 2.5pt 10pt;
-      font-family: "{code_font}", Consolas, "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", monospace;
+      font-family: "{code_font}", "NOTONOTO", Consolas, "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", monospace;
       font-size: 0.78em;
       font-weight: 600;
       color: {quote_text};
@@ -326,7 +326,7 @@ fn generate_preview_matching_css(
     pre.code-block {{
       margin: 0;
       padding: 8pt 10pt;
-      font-family: "{code_font}", Consolas, "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", monospace;
+      font-family: "{code_font}", "NOTONOTO", Consolas, "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", monospace;
       font-size: 0.90em;
       line-height: 1.45;
       color: {code_text};

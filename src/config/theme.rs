@@ -185,17 +185,10 @@ impl Default for ThemeConfig {
 
 impl ThemeConfig {
     pub fn preset_standard() -> Self {
-        #[cfg(target_os = "windows")]
         let (body_font, heading_font, code_font) = (
-            "Yu Gothic".to_string(),
-            "Yu Gothic".to_string(),
-            "Consolas".to_string(),
-        );
-        #[cfg(not(target_os = "windows"))]
-        let (body_font, heading_font, code_font) = (
-            "Noto Sans CJK JP".to_string(),
-            "Noto Sans CJK JP".to_string(),
-            "DejaVu Sans Mono".to_string(),
+            "Gen Interface JP".to_string(),
+            "Gen Interface JP".to_string(),
+            "NOTONOTO".to_string(),
         );
 
         Self {
@@ -326,16 +319,8 @@ impl ThemeConfig {
     pub fn preset_academic() -> Self {
         let mut t = Self::preset_standard();
         t.theme_name = "Academic / 論文・レポート調 (明朝)".to_string();
-        #[cfg(target_os = "windows")]
-        {
-            t.body_font = "Yu Mincho".to_string();
-            t.heading_font = "Yu Gothic".to_string();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            t.body_font = "Noto Serif CJK JP".to_string();
-            t.heading_font = "Noto Sans CJK JP".to_string();
-        }
+        t.body_font = "Shippori Mincho".to_string();
+        t.heading_font = "Gen Interface JP".to_string();
         t.base_font_size = 10.5;
         t.line_height = 1.75;
         t.metadata_mode = MetadataDisplayMode::HeaderCard;
@@ -351,16 +336,8 @@ impl ThemeConfig {
     pub fn preset_vivid_emphasis() -> Self {
         let mut t = Self::preset_standard();
         t.theme_name = "Vivid Tech / 強調カスタム重視".to_string();
-        #[cfg(target_os = "windows")]
-        {
-            t.body_font = "Meiryo".to_string();
-            t.heading_font = "Meiryo".to_string();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            t.body_font = "Noto Sans CJK JP".to_string();
-            t.heading_font = "Noto Sans CJK JP".to_string();
-        }
+        t.body_font = "Gen Interface JP".to_string();
+        t.heading_font = "Gen Interface JP".to_string();
         t.metadata_mode = MetadataDisplayMode::PropertyTable;
         t.bold_style.color = [185, 28, 28]; // Deep crimson bold
         t.bold_style.size_scale = 1.12; // Slightly larger bold!
@@ -380,16 +357,8 @@ impl ThemeConfig {
         t.theme_name = "Warm Editorial / 書籍・Zine風".to_string();
         t.page_background = [253, 251, 247];
         t.text_color = [45, 38, 34];
-        #[cfg(target_os = "windows")]
-        {
-            t.body_font = "Yu Mincho".to_string();
-            t.heading_font = "Yu Mincho".to_string();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            t.body_font = "Noto Serif CJK JP".to_string();
-            t.heading_font = "Noto Serif CJK JP".to_string();
-        }
+        t.body_font = "Shippori Mincho".to_string();
+        t.heading_font = "Shippori Mincho".to_string();
         t.bold_style.color = [154, 52, 18];
         t.bold_style.size_scale = 1.05;
         t.highlight_style.background_color = [254, 215, 170];

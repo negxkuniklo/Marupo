@@ -1183,6 +1183,9 @@ impl MarkdownToPdfApp {
                     |ui| {
                         // Quick font chips (show installed Japanese fonts on the current OS)
                         let all_chips = [
+                            ("Gen Interface JP", "Gen Interface JP"),
+                            ("しっぽり明朝", "Shippori Mincho"),
+                            ("NOTONOTO", "NOTONOTO"),
                             ("游ゴシック", "Yu Gothic"),
                             ("游明朝", "Yu Mincho"),
                             ("メイリオ", "Meiryo"),

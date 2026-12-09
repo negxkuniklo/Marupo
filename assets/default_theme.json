@@ -1,8 +1,8 @@
 {
   "theme_name": "Standard Clean (標準)",
-  "body_font": "Yu Gothic",
-  "heading_font": "Yu Gothic",
-  "code_font": "Consolas",
+  "body_font": "Gen Interface JP",
+  "heading_font": "Gen Interface JP",
+  "code_font": "NOTONOTO",
   "base_font_size": 10.5,
   "line_height": 1.65,
   "paragraph_spacing": 8.0,

@@ -36,6 +36,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.2.3" date="2026-12-09">
+      <description>
+        <p>Updated default fonts to Gen Interface JP (Sans), Shippori Mincho (Serif), and NOTONOTO (Code), and added a bundled-fonts build variant with all three fonts embedded.</p>
+      </description>
+    </release>
     <release version="0.2.2" date="2026-12-09">
       <description>
         <p>Preserved tab and space indentation in plain-text continuation lines and code blocks, added a configurable tab-width slider (1-8 spaces), and synced HTML tab/indent rendering.</p>

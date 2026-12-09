@@ -3,6 +3,22 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
+#[cfg(feature = "bundled-fonts")]
+const BUNDLED_FONTS: [(&str, &[u8]); 3] = [
+    (
+        "Gen Interface JP",
+        include_bytes!("../../assets/fonts/GenInterfaceJP-Regular.ttf"),
+    ),
+    (
+        "Shippori Mincho",
+        include_bytes!("../../assets/fonts/ShipporiMincho-Regular.ttf"),
+    ),
+    (
+        "NOTONOTO",
+        include_bytes!("../../assets/fonts/NOTONOTO-Regular.ttf"),
+    ),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LoadedFontId(pub usize);
 
@@ -68,6 +84,22 @@ impl FontSystem {
             }
         }
 
+        #[cfg(feature = "bundled-fonts")]
+        {
+            for (family_name, bytes) in BUNDLED_FONTS {
+                let already_has_regular = db.faces().any(|f| {
+                    f.style == fontdb::Style::Normal
+                        && f.weight == fontdb::Weight::NORMAL
+                        && f.families
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case(family_name))
+                });
+                if !already_has_regular {
+                    db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));
+                }
+            }
+        }
+
         let mut family_set = BTreeSet::new();
         for face in db.faces() {
             for (name, _) in &face.families {
@@ -89,6 +121,11 @@ impl FontSystem {
 
         // Preload reliable fallback chain (Japanese + Latin + Monospace + Math/Symbols across Windows & Linux)
         let fallbacks = [
+            // Preferred default fonts (when installed)
+            "Gen Interface JP",
+            "Shippori Mincho",
+            "しっぽり明朝",
+            "NOTONOTO",
             // Windows Japanese & UI/Math
             "Yu Gothic",
             "游ゴシック",
@@ -236,6 +273,8 @@ impl FontSystem {
             "Yu Gothic",
             "MS UI Gothic",
             "MS Gothic",
+            // Bundled / Preferred
+            "Gen Interface JP",
             // Linux / Open-source
             "Noto Sans CJK JP",
             "Noto Sans JP",
@@ -490,6 +529,45 @@ fn family_aliases(name: &str) -> Vec<String> {
     let trimmed = name.trim();
     let mut out = vec![trimmed.to_string()];
     match trimmed.to_lowercase().as_str() {
+        "gen interface jp" => {
+            out.extend([
+                "Gen Interface JP".to_string(),
+                "Yu Gothic".to_string(),
+                "游ゴシック".to_string(),
+                "Yu Gothic UI".to_string(),
+                "Noto Sans CJK JP".to_string(),
+                "Noto Sans JP".to_string(),
+                "IPAexGothic".to_string(),
+                "IPAGothic".to_string(),
+                "TakaoPGothic".to_string(),
+                "VL PGothic".to_string(),
+                "BIZ UDPGothic".to_string(),
+            ]);
+        }
+        "shippori mincho" | "しっぽり明朝" => {
+            out.extend([
+                "Shippori Mincho".to_string(),
+                "しっぽり明朝".to_string(),
+                "Yu Mincho".to_string(),
+                "游明朝".to_string(),
+                "Noto Serif CJK JP".to_string(),
+                "Noto Serif JP".to_string(),
+                "IPAexMincho".to_string(),
+                "IPAMincho".to_string(),
+                "TakaoMincho".to_string(),
+            ]);
+        }
+        "notonoto" => {
+            out.extend([
+                "NOTONOTO".to_string(),
+                "Consolas".to_string(),
+                "Noto Sans Mono".to_string(),
+                "DejaVu Sans Mono".to_string(),
+                "Liberation Mono".to_string(),
+                "Ubuntu Mono".to_string(),
+                "JetBrains Mono".to_string(),
+            ]);
+        }
         "yu gothic" | "游ゴシック" | "yugothic" => {
             out.extend([
                 "Yu Gothic".to_string(),
@@ -604,4 +682,48 @@ fn family_aliases(name: &str) -> Vec<String> {
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_font_aliases_resolve() {
+        let mut sys = FontSystem::new();
+        // Should always resolve (either exact preferred font or reliable OS fallback)
+        let _sans = sys.resolve_family_or_default("Gen Interface JP");
+        let _serif = sys.resolve_family_or_default("Shippori Mincho");
+        let _serif_ja = sys.resolve_family_or_default("しっぽり明朝");
+        let _code = sys.resolve_family_or_default("NOTONOTO");
+
+        // On systems where these fonts are installed, verify exact family availability
+        if sys.has_family("Gen Interface JP") {
+            assert!(sys.load_family("Gen Interface JP").is_some());
+        }
+        if sys.has_family("Shippori Mincho") {
+            assert!(sys.load_family("Shippori Mincho").is_some());
+            assert!(sys.load_family("しっぽり明朝").is_some());
+        }
+        if sys.has_family("NOTONOTO") {
+            assert!(sys.load_family("NOTONOTO").is_some());
+        }
+    }
+
+    #[cfg(feature = "bundled-fonts")]
+    #[test]
+    fn test_bundled_fonts_are_always_available() {
+        let mut sys = FontSystem::new();
+        assert!(sys.has_family("Gen Interface JP"));
+        assert!(sys.has_family("Shippori Mincho"));
+        assert!(sys.has_family("NOTONOTO"));
+
+        let sans = sys.load_family("Gen Interface JP").expect("Gen Interface JP");
+        let serif = sys.load_family("Shippori Mincho").expect("Shippori Mincho");
+        let code = sys.load_family("NOTONOTO").expect("NOTONOTO");
+
+        assert!(sys.try_char_in_font(sans, 'あ').is_some());
+        assert!(sys.try_char_in_font(serif, 'あ').is_some());
+        assert!(sys.try_char_in_font(code, 'A').is_some());
+    }
 }
