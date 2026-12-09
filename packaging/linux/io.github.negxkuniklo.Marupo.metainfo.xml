@@ -36,6 +36,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.2.2" date="2026-12-09">
+      <description>
+        <p>Preserved tab and space indentation in plain-text continuation lines and code blocks, added a configurable tab-width slider (1-8 spaces), and synced HTML tab/indent rendering.</p>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-04">
       <description>
         <p>Fixed HTML page-break tags (such as &lt;div style="page-break-before:always"&gt;&lt;/div&gt;) and Japanese punctuation-adjacent emphasis (such as **【】**).</p>

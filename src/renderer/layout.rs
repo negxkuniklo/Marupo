@@ -2287,7 +2287,18 @@ mod tests {
 
         let mut rows: Vec<(f32, f32)> = Vec::new();
         for p in &layout.pages[0].primitives {
-            if let LayoutPrimitive::Glyph { x, baseline_y, .. } = *p {
+            if let LayoutPrimitive::Glyph {
+                font_id,
+                glyph_id,
+                x,
+                baseline_y,
+                ..
+            } = *p
+            {
+                // Skip invisible space glyphs so we measure the actual visible start of each line
+                if fonts.outline_glyph_em(font_id, glyph_id).is_empty() {
+                    continue;
+                }
                 if !rows.iter().any(|(ry, _)| (ry - baseline_y).abs() < 1.0) {
                     rows.push((baseline_y, x));
                 }

@@ -715,8 +715,9 @@ fn convert_blockquote_or_callout(mut blocks: Vec<DocBlock>) -> DocBlock {
             ];
 
             for (marker, kind) in markers {
-                if trimmed.len() >= marker.len()
-                    && trimmed[..marker.len()].eq_ignore_ascii_case(marker)
+                if trimmed
+                    .get(..marker.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(marker))
                 {
                     let after_marker = trimmed[marker.len()..].trim_start_matches(' ');
                     // Extract custom title if on the same line before a SoftBreak/HardBreak
