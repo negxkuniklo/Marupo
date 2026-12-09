@@ -1314,6 +1314,18 @@ impl MarkdownToPdfApp {
                                     )
                                     .changed();
                                 ui.end_row();
+
+                                field_label(ui, "タブ幅");
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut self.theme.tab_size, 1..=8)
+                                            .suffix(" スペース"),
+                                    )
+                                    .on_hover_text(
+                                        "タブ (\\t) 1つ分のインデント幅（半角スペース何個分か）を調整します",
+                                    )
+                                    .changed();
+                                ui.end_row();
                             });
                     },
                 );

@@ -71,7 +71,7 @@ pub fn export_html_string(doc: &ParsedDocument, theme: &ThemeConfig) -> String {
 
     // 4. Footnotes
     if !doc.footnotes.is_empty() {
-        render_footnotes_html(&mut html, &doc.footnotes, theme.strict_line_breaks);
+        render_footnotes_html(&mut html, &doc.footnotes, theme.strict_line_breaks, theme.tab_size);
     }
 
     let _ = write!(
@@ -332,6 +332,11 @@ fn generate_preview_matching_css(
       color: {code_text};
       white-space: pre-wrap;
       word-break: break-word;
+      tab-size: {tab_size};
+      -moz-tab-size: {tab_size};
+    }}
+    .md-tab {{
+      white-space: pre;
     }}
     /* Blockquote & Callouts */
     blockquote.md-quote {{
@@ -521,6 +526,7 @@ fn generate_preview_matching_css(
         code_font = theme.code_font,
         base_size = theme.base_font_size,
         line_height = theme.line_height,
+        tab_size = theme.tab_size.clamp(1, 16),
         p_space = theme.paragraph_spacing,
         fm_bot = theme.paragraph_spacing * 1.5,
         h_top = theme.paragraph_spacing * 1.3,
@@ -672,12 +678,12 @@ fn render_block_html(
                 _ => "h6",
             };
             let _ = write!(out, r#"    <{} id="heading-{}">"#, tag, *heading_idx);
-            render_spans_html(out, spans, theme.strict_line_breaks);
+            render_spans_html(out, spans, theme.strict_line_breaks, theme.tab_size);
             let _ = writeln!(out, "</{}>", tag);
         }
         DocBlock::Paragraph(spans) => {
             let _ = write!(out, "    <p>");
-            render_spans_html(out, spans, theme.strict_line_breaks);
+            render_spans_html(out, spans, theme.strict_line_breaks, theme.tab_size);
             let _ = writeln!(out, "</p>");
         }
         DocBlock::CodeBlock { lang, code } => {
@@ -747,14 +753,14 @@ fn render_block_html(
                         r#"      <li class="task-item"><span class="{}">{}</span><div>"#,
                         cls, mark
                     );
-                    render_spans_html(out, &item.spans, theme.strict_line_breaks);
+                    render_spans_html(out, &item.spans, theme.strict_line_breaks, theme.tab_size);
                     for sb in &item.sub_blocks {
                         render_block_html(out, sb, doc, theme, heading_idx);
                     }
                     let _ = writeln!(out, "</div></li>");
                 } else {
                     let _ = write!(out, "      <li>");
-                    render_spans_html(out, &item.spans, theme.strict_line_breaks);
+                    render_spans_html(out, &item.spans, theme.strict_line_breaks, theme.tab_size);
                     for sb in &item.sub_blocks {
                         render_block_html(out, sb, doc, theme, heading_idx);
                     }
@@ -784,7 +790,7 @@ fn render_block_html(
                 let _ = writeln!(out, "      <thead><tr>");
                 for (c_idx, cell) in headers.iter().enumerate() {
                     let _ = write!(out, r#"        <th style="text-align: {};">"#, align_str(c_idx));
-                    render_spans_html(out, cell, theme.strict_line_breaks);
+                    render_spans_html(out, cell, theme.strict_line_breaks, theme.tab_size);
                     let _ = writeln!(out, "</th>");
                 }
                 let _ = writeln!(out, "      </tr></thead>");
@@ -794,7 +800,7 @@ fn render_block_html(
                 let _ = writeln!(out, "        <tr>");
                 for (c_idx, cell) in row.iter().enumerate() {
                     let _ = write!(out, r#"          <td style="text-align: {};">"#, align_str(c_idx));
-                    render_spans_html(out, cell, theme.strict_line_breaks);
+                    render_spans_html(out, cell, theme.strict_line_breaks, theme.tab_size);
                     let _ = writeln!(out, "</td>");
                 }
                 let _ = writeln!(out, "        </tr>");
@@ -815,21 +821,57 @@ fn render_block_html(
     }
 }
 
-fn render_spans_html(out: &mut String, spans: &[InlineSpan], strict_line_breaks: bool) {
+fn render_spans_html(
+    out: &mut String,
+    spans: &[InlineSpan],
+    strict_line_breaks: bool,
+    tab_size: u8,
+) {
+    let tab_spaces = " ".repeat(tab_size.max(1) as usize);
+    let mut at_line_start = true;
+    let mut skip_leading_ws = false;
+    let mut prev_was_space = false;
+
     for span in spans {
         match span {
             InlineSpan::Text { text, flags } => {
-                write_flagged_html(out, &escape_html(text), flags, false);
+                let formatted = format_inline_html_text(
+                    text,
+                    &tab_spaces,
+                    &mut at_line_start,
+                    &mut skip_leading_ws,
+                    &mut prev_was_space,
+                    false,
+                );
+                if !formatted.is_empty() {
+                    write_flagged_html(out, &formatted, flags, false);
+                }
             }
             InlineSpan::InlineCode { code, flags } => {
-                write_flagged_html(out, &escape_html(code), flags, true);
+                skip_leading_ws = false;
+                let mut code_skip = false;
+                let formatted = format_inline_html_text(
+                    code,
+                    &tab_spaces,
+                    &mut at_line_start,
+                    &mut code_skip,
+                    &mut prev_was_space,
+                    true,
+                );
+                write_flagged_html(out, &formatted, flags, true);
             }
             InlineSpan::InlineMath(math_node) => {
+                skip_leading_ws = false;
+                at_line_start = false;
+                prev_was_space = false;
                 let _ = write!(out, r#"<span class="math-inline">"#);
                 render_math_html(out, math_node);
                 let _ = write!(out, "</span>");
             }
             InlineSpan::FootnoteRef { number, .. } => {
+                skip_leading_ws = false;
+                at_line_start = false;
+                prev_was_space = false;
                 let _ = write!(
                     out,
                     r##"<sup class="fn-ref"><a href="#fn-{}">[{}]</a></sup>"##,
@@ -839,15 +881,102 @@ fn render_spans_html(out: &mut String, spans: &[InlineSpan], strict_line_breaks:
             InlineSpan::SoftBreak => {
                 if strict_line_breaks {
                     out.push(' ');
+                    skip_leading_ws = true;
+                    at_line_start = false;
+                    prev_was_space = true;
                 } else {
                     out.push_str("<br>");
+                    skip_leading_ws = false;
+                    at_line_start = true;
+                    prev_was_space = false;
                 }
             }
             InlineSpan::HardBreak => {
                 out.push_str("<br>");
+                skip_leading_ws = false;
+                at_line_start = true;
+                prev_was_space = false;
             }
         }
     }
+}
+
+fn format_inline_html_text(
+    text: &str,
+    tab_spaces: &str,
+    at_line_start: &mut bool,
+    skip_leading_ws: &mut bool,
+    prev_was_space: &mut bool,
+    is_code: bool,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\r' {
+            continue;
+        }
+        if c == '\n' {
+            out.push_str("<br>");
+            *at_line_start = true;
+            *skip_leading_ws = false;
+            *prev_was_space = false;
+            continue;
+        }
+        if *skip_leading_ws {
+            if c == ' ' || c == '\t' {
+                continue;
+            }
+            *skip_leading_ws = false;
+        }
+        match c {
+            '\t' => {
+                out.push_str(r#"<span class="md-tab">"#);
+                out.push_str(tab_spaces);
+                out.push_str("</span>");
+                *at_line_start = false;
+                *prev_was_space = true;
+            }
+            ' ' => {
+                if *at_line_start || *prev_was_space || is_code {
+                    out.push_str("&nbsp;");
+                } else {
+                    out.push(' ');
+                }
+                *at_line_start = false;
+                *prev_was_space = true;
+            }
+            '&' => {
+                out.push_str("&amp;");
+                *at_line_start = false;
+                *prev_was_space = false;
+            }
+            '<' => {
+                out.push_str("&lt;");
+                *at_line_start = false;
+                *prev_was_space = false;
+            }
+            '>' => {
+                out.push_str("&gt;");
+                *at_line_start = false;
+                *prev_was_space = false;
+            }
+            '"' => {
+                out.push_str("&quot;");
+                *at_line_start = false;
+                *prev_was_space = false;
+            }
+            '\'' => {
+                out.push_str("&#39;");
+                *at_line_start = false;
+                *prev_was_space = false;
+            }
+            _ => {
+                out.push(c);
+                *at_line_start = false;
+                *prev_was_space = false;
+            }
+        }
+    }
+    out
 }
 
 fn write_flagged_html(out: &mut String, escaped_content: &str, flags: &InlineFlags, is_code: bool) {
@@ -955,7 +1084,12 @@ fn render_math_html(out: &mut String, node: &MathNode) {
     }
 }
 
-fn render_footnotes_html(out: &mut String, footnotes: &[FootnoteDef], strict_line_breaks: bool) {
+fn render_footnotes_html(
+    out: &mut String,
+    footnotes: &[FootnoteDef],
+    strict_line_breaks: bool,
+    tab_size: u8,
+) {
     let _ = writeln!(out, r#"    <section class="footnotes-section">"#);
     for fdef in footnotes {
         let _ = write!(
@@ -963,7 +1097,7 @@ fn render_footnotes_html(out: &mut String, footnotes: &[FootnoteDef], strict_lin
             r#"      <div class="footnote-item" id="fn-{}"><strong>[{}]</strong> "#,
             fdef.number, fdef.number
         );
-        render_spans_html(out, &fdef.spans, strict_line_breaks);
+        render_spans_html(out, &fdef.spans, strict_line_breaks, tab_size);
         let _ = writeln!(out, "</div>");
     }
     let _ = writeln!(out, "    </section>");
@@ -982,4 +1116,31 @@ fn escape_html(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::parse_markdown;
+
+    #[test]
+    fn test_html_tab_indent_and_tab_size() {
+        let doc = parse_markdown("1行目\n\tタブ行\n  スペース行");
+        let mut theme = ThemeConfig::default();
+        theme.tab_size = 4;
+        let html = export_html_string(&doc, &theme);
+        assert!(html.contains("tab-size: 4;"));
+        assert!(html.contains(r#"<br><span class="md-tab">    </span>タブ行"#));
+        assert!(html.contains("<br>&nbsp;&nbsp;スペース行"));
+
+        theme.tab_size = 2;
+        let html2 = export_html_string(&doc, &theme);
+        assert!(html2.contains("tab-size: 2;"));
+        assert!(html2.contains(r#"<br><span class="md-tab">  </span>タブ行"#));
+
+        theme.strict_line_breaks = true;
+        let html_strict = export_html_string(&doc, &theme);
+        assert!(!html_strict.contains(r#"<span class="md-tab">"#));
+        assert!(html_strict.contains("1行目 タブ行 スペース行"));
+    }
 }

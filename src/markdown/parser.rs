@@ -130,7 +130,8 @@ pub struct ParsedDocument {
 pub fn parse_markdown(input: &str) -> ParsedDocument {
     let (frontmatter, body) = extract_frontmatter(input);
     let pb_preprocessed = preprocess_page_break_html(body);
-    let (preprocessed, emphasis_sentinel) = preprocess_cjk_emphasis(&pb_preprocessed);
+    let (indent_preprocessed, indent_sentinel) = preprocess_line_indent(&pb_preprocessed);
+    let (preprocessed, emphasis_sentinel) = preprocess_cjk_emphasis(&indent_preprocessed);
 
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
@@ -142,7 +143,7 @@ pub fn parse_markdown(input: &str) -> ParsedDocument {
     let parser = Parser::new_ext(&preprocessed, opts);
     let events: Vec<Event> = parser.collect();
 
-    let mut builder = AstBuilder::new(emphasis_sentinel);
+    let mut builder = AstBuilder::new(emphasis_sentinel, indent_sentinel);
     builder.process_events(&events);
 
     ParsedDocument {
@@ -183,10 +184,11 @@ struct AstBuilder {
     footnote_numbers: HashMap<String, usize>,
     footnotes: Vec<FootnoteDef>,
     emphasis_sentinel: Option<char>,
+    indent_sentinel: Option<char>,
 }
 
 impl AstBuilder {
-    fn new(emphasis_sentinel: Option<char>) -> Self {
+    fn new(emphasis_sentinel: Option<char>, indent_sentinel: Option<char>) -> Self {
         Self {
             root_blocks: Vec::new(),
             stack: vec![Container::Root],
@@ -194,7 +196,23 @@ impl AstBuilder {
             footnote_numbers: HashMap::new(),
             footnotes: Vec::new(),
             emphasis_sentinel,
+            indent_sentinel,
         }
+    }
+
+    fn strip_sentinels(&self, raw: &str) -> String {
+        let mut s = raw.to_string();
+        if let Some(es) = self.emphasis_sentinel {
+            if s.contains(es) {
+                s = s.replace(es, "");
+            }
+        }
+        if let Some(is) = self.indent_sentinel {
+            if s.contains(is) {
+                s = s.replace(is, "");
+            }
+        }
+        s
     }
 
     fn get_or_assign_footnote(&mut self, label: &str) -> usize {
@@ -215,7 +233,7 @@ impl AstBuilder {
                 Event::Text(text) => self.push_text_with_highlights(text),
                 Event::Code(code) => {
                     let span = InlineSpan::InlineCode {
-                        code: code.to_string(),
+                        code: self.strip_sentinels(code),
                         flags: self.flags.clone(),
                     };
                     self.push_inline(span);
@@ -364,10 +382,7 @@ impl AstBuilder {
             Tag::Emphasis => self.flags.italic = true,
             Tag::Strikethrough => self.flags.strikethrough = true,
             Tag::Link { dest_url, .. } => {
-                let url = match self.emphasis_sentinel {
-                    Some(s) if dest_url.contains(s) => dest_url.replace(s, ""),
-                    _ => dest_url.to_string(),
-                };
+                let url = self.strip_sentinels(dest_url);
                 self.flags.link_url = Some(url);
             }
             _ => {}
@@ -544,25 +559,18 @@ impl AstBuilder {
     }
 
     fn push_text_with_highlights(&mut self, raw_text: &str) {
+        let cleaned = self.strip_sentinels(raw_text);
         if let Some(Container::CodeBlock { code, .. }) = self.stack.last_mut() {
-            code.push_str(raw_text);
+            code.push_str(&cleaned);
             return;
         }
 
-        let cleaned_owned: String;
-        let cleaned: &str = match self.emphasis_sentinel {
-            Some(sentinel) if raw_text.contains(sentinel) => {
-                cleaned_owned = raw_text.replace(sentinel, "");
-                &cleaned_owned
-            }
-            _ => raw_text,
-        };
         if cleaned.is_empty() {
             return;
         }
 
         // Parse `==highlight==` inline syntax inside normal text
-        let mut rest = cleaned;
+        let mut rest = cleaned.as_str();
         while let Some(start_idx) = rest.find("==") {
             let before = &rest[..start_idx];
             if !before.is_empty() {
@@ -607,12 +615,7 @@ impl AstBuilder {
             return;
         }
 
-        let mut inner_text = extract_html_inner_text(raw);
-        if let Some(sentinel) = self.emphasis_sentinel {
-            if inner_text.contains(sentinel) {
-                inner_text = inner_text.replace(sentinel, "");
-            }
-        }
+        let inner_text = self.strip_sentinels(&extract_html_inner_text(raw));
         let has_inner = !inner_text.is_empty();
 
         if info.before {
@@ -1141,6 +1144,317 @@ fn preprocess_page_break_html(body: &str) -> String {
     out
 }
 
+fn split_leading_ws(s: &str) -> (&str, &str) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    (&s[..i], &s[i..])
+}
+
+fn measure_indent_cols(ws: &str) -> usize {
+    let mut cols = 0;
+    for b in ws.bytes() {
+        match b {
+            b' ' => cols += 1,
+            b'\t' => cols += 4 - (cols % 4),
+            _ => {}
+        }
+    }
+    cols
+}
+
+fn split_blockquote_prefix(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut pos = 0;
+    let mut matched = false;
+
+    loop {
+        let mut spaces = 0;
+        while pos + spaces < bytes.len() && bytes[pos + spaces] == b' ' && spaces < 3 {
+            spaces += 1;
+        }
+        if pos + spaces < bytes.len() && bytes[pos + spaces] == b'>' {
+            matched = true;
+            pos += spaces + 1;
+            if pos < bytes.len() && bytes[pos] == b' ' {
+                pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+
+    if matched {
+        Some((&line[..pos], &line[pos..]))
+    } else {
+        None
+    }
+}
+
+fn is_thematic_break(after_ws: &str) -> bool {
+    let bytes = after_ws.as_bytes();
+    let mut marker: Option<u8> = None;
+    let mut count = 0usize;
+    for &b in bytes {
+        if b == b' ' || b == b'\t' {
+            continue;
+        }
+        if matches!(b, b'-' | b'*' | b'_') {
+            if let Some(m) = marker {
+                if m != b {
+                    return false;
+                }
+            } else {
+                marker = Some(b);
+            }
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_atx_heading(after_ws: &str) -> bool {
+    let bytes = after_ws.as_bytes();
+    let mut hashes = 0;
+    while hashes < bytes.len() && bytes[hashes] == b'#' {
+        hashes += 1;
+    }
+    (1..=6).contains(&hashes)
+        && (hashes == bytes.len() || bytes[hashes] == b' ' || bytes[hashes] == b'\t')
+}
+
+fn is_setext_equals(after_ws: &str) -> bool {
+    let t = after_ws.trim();
+    !t.is_empty() && t.bytes().all(|b| b == b'=')
+}
+
+fn parse_list_marker_width(after_ws: &str) -> Option<usize> {
+    if is_thematic_break(after_ws) {
+        return None;
+    }
+    let bytes = after_ws.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if matches!(bytes[0], b'-' | b'*' | b'+') {
+        if bytes.len() == 1 {
+            return Some(1);
+        }
+        if bytes[1] == b' ' || bytes[1] == b'\t' {
+            return Some(2);
+        }
+        return None;
+    }
+    let mut digits = 0;
+    while digits < bytes.len() && digits < 9 && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    if digits > 0 && digits < bytes.len() && matches!(bytes[digits], b'.' | b')') {
+        let end = digits + 1;
+        if end == bytes.len() {
+            return Some(end);
+        }
+        if bytes[end] == b' ' || bytes[end] == b'\t' {
+            return Some(end + 1);
+        }
+    }
+    None
+}
+
+fn is_non_list_block_start(after_ws: &str) -> bool {
+    is_atx_heading(after_ws)
+        || is_thematic_break(after_ws)
+        || is_setext_equals(after_ws)
+        || after_ws.starts_with('>')
+        || detect_fence_open(after_ws).is_some()
+        || after_ws.starts_with("$$")
+        || after_ws.starts_with('|')
+        || (after_ws.starts_with("[^") && after_ws.contains("]:"))
+        || classify_standalone_page_break_line(after_ws.trim()).is_some()
+}
+
+fn is_block_start_line(after_ws: &str) -> bool {
+    parse_list_marker_width(after_ws).is_some() || is_non_list_block_start(after_ws)
+}
+
+/// Preserves leading tabs/spaces on paragraph & blockquote continuation lines so CommonMark
+/// does not strip user-entered indentation when soft line breaks are rendered as line breaks.
+fn preprocess_line_indent(input: &str) -> (String, Option<char>) {
+    const CANDIDATES: [char; 4] = ['\u{E000}', '\u{E001}', '\u{E002}', '\u{F000}'];
+    let Some(sentinel) = CANDIDATES.into_iter().find(|&c| !input.contains(c)) else {
+        return (input.to_string(), None);
+    };
+
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut inserted = false;
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_display_math = false;
+    let mut in_indented_code = false;
+    let mut prev_allows_continuation = false;
+    let mut prev_was_blockquote = false;
+    let mut list_content_col: Option<usize> = None;
+
+    for (line_idx, raw_line) in input.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        if let Some((fch, flen)) = fence {
+            out.push_str(line);
+            if is_fence_close(line, fch, flen) {
+                fence = None;
+            }
+            prev_allows_continuation = false;
+            prev_was_blockquote = false;
+            in_indented_code = false;
+            list_content_col = None;
+            continue;
+        }
+
+        if let Some(f) = detect_fence_open(line) {
+            fence = Some(f);
+            out.push_str(line);
+            prev_allows_continuation = false;
+            prev_was_blockquote = false;
+            in_indented_code = false;
+            list_content_col = None;
+            continue;
+        }
+
+        if line.trim() == "$$" {
+            in_display_math = !in_display_math;
+            out.push_str(line);
+            prev_allows_continuation = false;
+            prev_was_blockquote = false;
+            in_indented_code = false;
+            list_content_col = None;
+            continue;
+        }
+
+        if in_display_math {
+            out.push_str(line);
+            prev_allows_continuation = false;
+            continue;
+        }
+
+        if line.trim().is_empty() {
+            out.push_str(line);
+            prev_allows_continuation = false;
+            prev_was_blockquote = false;
+            in_indented_code = false;
+            list_content_col = None;
+            continue;
+        }
+
+        if let Some((quote_prefix, rest)) = split_blockquote_prefix(line) {
+            in_indented_code = false;
+            list_content_col = None;
+            if rest.trim().is_empty() {
+                out.push_str(line);
+                prev_allows_continuation = false;
+                prev_was_blockquote = true;
+                continue;
+            }
+            let (ws, after_ws) = split_leading_ws(rest);
+            if prev_was_blockquote
+                && prev_allows_continuation
+                && !ws.is_empty()
+                && !is_block_start_line(after_ws)
+            {
+                out.push_str(quote_prefix);
+                out.push(sentinel);
+                out.push_str(rest);
+                inserted = true;
+                prev_allows_continuation = true;
+            } else {
+                out.push_str(line);
+                prev_allows_continuation = !is_non_list_block_start(after_ws);
+            }
+            prev_was_blockquote = true;
+            continue;
+        }
+
+        prev_was_blockquote = false;
+        let (ws, after_ws) = split_leading_ws(line);
+
+        if in_indented_code && is_indented_code_line(line) {
+            out.push_str(line);
+            continue;
+        }
+
+        if !prev_allows_continuation && is_indented_code_line(line) {
+            out.push_str(line);
+            in_indented_code = true;
+            prev_allows_continuation = false;
+            list_content_col = None;
+            continue;
+        }
+
+        in_indented_code = false;
+
+        if prev_allows_continuation && !ws.is_empty() {
+            if let Some(marker_w) = parse_list_marker_width(after_ws) {
+                out.push_str(line);
+                let indent_cols = measure_indent_cols(ws);
+                list_content_col = Some(indent_cols + marker_w);
+                prev_allows_continuation = !after_ws[marker_w..].trim().is_empty();
+            } else if is_non_list_block_start(after_ws) {
+                out.push_str(line);
+                prev_allows_continuation = false;
+                list_content_col = None;
+            } else {
+                // Continuation line with indentation
+                if let Some(req_col) = list_content_col {
+                    if ws.contains('\t') {
+                        out.push(sentinel);
+                        out.push_str(line);
+                        inserted = true;
+                    } else if ws.len() > req_col {
+                        out.push_str(&ws[..req_col]);
+                        out.push(sentinel);
+                        out.push_str(&ws[req_col..]);
+                        out.push_str(after_ws);
+                        inserted = true;
+                    } else {
+                        // Standard list hanging alignment spaces (<= marker width)
+                        out.push_str(line);
+                    }
+                } else {
+                    out.push(sentinel);
+                    out.push_str(line);
+                    inserted = true;
+                }
+                prev_allows_continuation = true;
+            }
+            continue;
+        }
+
+        out.push_str(line);
+        if let Some(marker_w) = parse_list_marker_width(after_ws) {
+            let indent_cols = measure_indent_cols(ws);
+            list_content_col = Some(indent_cols + marker_w);
+            prev_allows_continuation = !after_ws[marker_w..].trim().is_empty();
+        } else if is_non_list_block_start(after_ws) {
+            prev_allows_continuation = false;
+            list_content_col = None;
+        } else {
+            prev_allows_continuation = true;
+            list_content_col = None;
+        }
+    }
+
+    if inserted {
+        (out, Some(sentinel))
+    } else {
+        (input.to_string(), None)
+    }
+}
+
 fn is_commonmark_punct_or_symbol(c: char) -> bool {
     if c.is_ascii_punctuation() {
         return true;
@@ -1602,5 +1916,63 @@ mod tests {
             collect_bold_texts(spans_edge),
             vec!["【重要】", "・項目・", "【二重】"]
         );
+    }
+
+    #[test]
+    fn test_continuation_tab_indent_preservation() {
+        // Plain text continuation with single & double tabs
+        let md = "1行目の文章\n\tタブ1つの平文\n\t\tタブ2つの平文";
+        let doc = parse_markdown(md);
+        assert_eq!(doc.blocks.len(), 1);
+        let DocBlock::Paragraph(spans) = &doc.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            collect_all_text(spans),
+            "1行目の文章 \tタブ1つの平文 \t\tタブ2つの平文"
+        );
+
+        // Indented code block after blank line must remain CodeBlock
+        let md_code = "前の段落\n\n\tコードブロックの行\n\t\t2段目インデント";
+        let doc_code = parse_markdown(md_code);
+        assert_eq!(doc_code.blocks.len(), 2);
+        assert!(matches!(doc_code.blocks[0], DocBlock::Paragraph(_)));
+        let DocBlock::CodeBlock { code, .. } = &doc_code.blocks[1] else {
+            panic!("expected code block after blank line");
+        };
+        assert_eq!(code, "コードブロックの行\n\t2段目インデント");
+
+        // Nested list with tab must stay nested list, and continuation tab in plain text works
+        let md_list = "- 親項目\n\t- 子項目\n\n通常文\n\t字下げ文";
+        let doc_list = parse_markdown(md_list);
+        assert_eq!(doc_list.blocks.len(), 2);
+        let DocBlock::List { items, .. } = &doc_list.blocks[0] else {
+            panic!("expected list");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].sub_blocks.len(), 1);
+        let DocBlock::Paragraph(p_spans) = &doc_list.blocks[1] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(collect_all_text(p_spans), "通常文 \t字下げ文");
+
+        // List hanging alignment spaces (2 spaces) must NOT add extra indentation
+        let md_list_hang = "- 長い項目の1行目\n  2行目の揃え";
+        let doc_hang = parse_markdown(md_list_hang);
+        let DocBlock::List { items, .. } = &doc_hang.blocks[0] else {
+            panic!("expected list");
+        };
+        assert_eq!(collect_all_text(&items[0].spans), "長い項目の1行目 2行目の揃え");
+
+        // Blockquote continuation with tab
+        let md_quote = "> 引用1行目\n> \t引用内のタブ行";
+        let doc_quote = parse_markdown(md_quote);
+        let DocBlock::BlockQuote(q_blocks) = &doc_quote.blocks[0] else {
+            panic!("expected blockquote");
+        };
+        let DocBlock::Paragraph(q_spans) = &q_blocks[0] else {
+            panic!("expected paragraph inside blockquote");
+        };
+        assert_eq!(collect_all_text(q_spans), "引用1行目 \t引用内のタブ行");
     }
 }

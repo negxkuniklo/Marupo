@@ -140,6 +140,7 @@ pub struct ThemeConfig {
     pub toc_title: String,
     pub max_toc_level: u8,
     pub strict_line_breaks: bool,
+    pub tab_size: u8,
 
     // Page Setup
     pub paper_size: PaperSize,
@@ -216,6 +217,7 @@ impl ThemeConfig {
             toc_title: "目次 / Table of Contents".to_string(),
             max_toc_level: 3,
             strict_line_breaks: false,
+            tab_size: 4,
 
             paper_size: PaperSize::A4,
             landscape: false,

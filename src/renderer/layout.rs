@@ -273,8 +273,8 @@ impl InlineAtom {
         }
     }
 
-    fn is_whitespace(&self) -> bool {
-        matches!(self, Self::Char { ch: ' ' | '\t', .. })
+    fn is_space(&self) -> bool {
+        matches!(self, Self::Char { ch: ' ', .. })
     }
 
     fn is_kinsoku_line_start(&self) -> bool {
@@ -1572,6 +1572,12 @@ impl<'a> LayoutContext<'a> {
         s
     }
 
+    fn tab_width_pt(&self, style: &ResolvedCharStyle) -> f32 {
+        let space_g = self.fonts.resolve_char(style.font_id, ' ');
+        let spaces = self.theme.tab_size.max(1) as f32;
+        space_g.advance_em * style.size_pt * spaces
+    }
+
     fn wrap_spans(
         &self,
         spans: &[InlineSpan],
@@ -1579,6 +1585,7 @@ impl<'a> LayoutContext<'a> {
         max_w: f32,
     ) -> Vec<WrappedLine> {
         let mut atoms: Vec<InlineAtom> = Vec::new();
+        let mut skip_leading_ws_after_soft_break = false;
 
         for span in spans {
             match span {
@@ -1586,10 +1593,26 @@ impl<'a> LayoutContext<'a> {
                     let style = self.resolve_span_style(base, flags);
                     for ch in text.chars() {
                         if ch == '\n' {
+                            skip_leading_ws_after_soft_break = false;
                             atoms.push(InlineAtom::ForcedBreak);
                             continue;
                         }
                         if ch == '\r' {
+                            continue;
+                        }
+                        if skip_leading_ws_after_soft_break {
+                            if ch == ' ' || ch == '\t' {
+                                continue;
+                            }
+                            skip_leading_ws_after_soft_break = false;
+                        }
+                        if ch == '\t' {
+                            atoms.push(InlineAtom::Char {
+                                ch: '\t',
+                                glyph_id: 0,
+                                width_pt: self.tab_width_pt(&style),
+                                style: style.clone(),
+                            });
                             continue;
                         }
                         let g = self.fonts.resolve_char(style.font_id, ch);
@@ -1604,10 +1627,20 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
                 InlineSpan::InlineCode { code, flags } => {
+                    skip_leading_ws_after_soft_break = false;
                     let mut style = self.resolve_span_style(base, flags);
                     style.font_id = self.rf.code;
                     apply_emp(&mut style, &self.theme.inline_code_style);
                     for ch in code.chars() {
+                        if ch == '\t' {
+                            atoms.push(InlineAtom::Char {
+                                ch: '\t',
+                                glyph_id: 0,
+                                width_pt: self.tab_width_pt(&style),
+                                style: style.clone(),
+                            });
+                            continue;
+                        }
                         let g = self.fonts.resolve_char(style.font_id, ch);
                         let mut char_style = style.clone();
                         char_style.font_id = g.font_id;
@@ -1620,10 +1653,12 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
                 InlineSpan::InlineMath(mnode) => {
+                    skip_leading_ws_after_soft_break = false;
                     let mbox = self.layout_math_node(mnode, base.size_pt * 1.04, base.color);
                     atoms.push(InlineAtom::Math { mbox });
                 }
                 InlineSpan::FootnoteRef { number, .. } => {
+                    skip_leading_ws_after_soft_break = false;
                     let mut sup_style = base.clone();
                     sup_style.size_pt = base.size_pt * 0.72;
                     sup_style.color = self.theme.link_color;
@@ -1650,11 +1685,14 @@ impl<'a> LayoutContext<'a> {
                             width_pt: g.advance_em * base.size_pt,
                             style: base.clone(),
                         });
+                        skip_leading_ws_after_soft_break = true;
                     } else {
+                        skip_leading_ws_after_soft_break = false;
                         atoms.push(InlineAtom::ForcedBreak);
                     }
                 }
                 InlineSpan::HardBreak => {
+                    skip_leading_ws_after_soft_break = false;
                     atoms.push(InlineAtom::ForcedBreak);
                 }
             }
@@ -1691,15 +1729,10 @@ impl<'a> LayoutContext<'a> {
             let chunk = &atoms[start..i];
             let chunk_w: f32 = chunk.iter().map(|a| a.width()).sum();
 
-            if cur_atoms.is_empty() && chunk.len() == 1 && chunk[0].is_whitespace() {
-                // Skip leading space on wrapped line
-                continue;
-            }
-
             if !cur_atoms.is_empty() && cur_w + chunk_w > max_w {
                 lines.push(finalize_line(std::mem::take(&mut cur_atoms), base.size_pt));
                 cur_w = 0.0;
-                if chunk.len() == 1 && chunk[0].is_whitespace() {
+                if chunk.len() == 1 && chunk[0].is_space() {
                     continue;
                 }
             }
@@ -2112,7 +2145,7 @@ fn apply_emp(target: &mut ResolvedCharStyle, emp: &EmphasisStyle) {
 }
 
 fn finalize_line(mut atoms: Vec<InlineAtom>, default_size: f32) -> WrappedLine {
-    while atoms.last().map(|a| a.is_whitespace()).unwrap_or(false) {
+    while atoms.last().map(|a| a.is_space()).unwrap_or(false) {
         atoms.pop();
     }
     let width: f32 = atoms.iter().map(|a| a.width()).sum();
@@ -2183,5 +2216,86 @@ fn shift_primitive(p: LayoutPrimitive, dx: f32, dy: f32) -> LayoutPrimitive {
             stroke_boost,
             slant,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::parse_markdown;
+
+    #[test]
+    fn test_plain_text_tab_indent_and_tab_size_scaling() {
+        let md = "1行目\n\t2行目\n\t\t3行目";
+        let doc = parse_markdown(md);
+        let mut fonts = FontSystem::new();
+
+        let mut theme4 = ThemeConfig::default();
+        theme4.tab_size = 4;
+        theme4.show_page_numbers = false;
+        let layout4 = layout_document(&doc, &theme4, &mut fonts);
+
+        let glyph_xs = |layout: &DocumentLayout| -> Vec<f32> {
+            let mut rows: Vec<(f32, f32)> = Vec::new();
+            for p in &layout.pages[0].primitives {
+                if let LayoutPrimitive::Glyph { x, baseline_y, .. } = *p {
+                    if !rows.iter().any(|(ry, _)| (ry - baseline_y).abs() < 1.0) {
+                        rows.push((baseline_y, x));
+                    }
+                }
+            }
+            rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            rows.into_iter().map(|(_, x)| x).collect()
+        };
+
+        let xs4 = glyph_xs(&layout4);
+        assert_eq!(xs4.len(), 3);
+        let indent_one_4 = xs4[1] - xs4[0];
+        let indent_two_4 = xs4[2] - xs4[0];
+        assert!(indent_one_4 > 5.0, "tab indent must shift line 2 right");
+        assert!(
+            (indent_two_4 - indent_one_4 * 2.0).abs() < 0.1,
+            "double tab must be 2x single tab"
+        );
+
+        let mut theme8 = theme4.clone();
+        theme8.tab_size = 8;
+        let layout8 = layout_document(&doc, &theme8, &mut fonts);
+        let xs8 = glyph_xs(&layout8);
+        let indent_one_8 = xs8[1] - xs8[0];
+        assert!(
+            (indent_one_8 - indent_one_4 * 2.0).abs() < 0.1,
+            "tab_size=8 must be 2x tab_size=4"
+        );
+
+        // Strict line breaks mode joins soft-broken lines into one line without tab indent
+        let mut theme_strict = theme4.clone();
+        theme_strict.strict_line_breaks = true;
+        let layout_strict = layout_document(&doc, &theme_strict, &mut fonts);
+        let xs_strict = glyph_xs(&layout_strict);
+        assert_eq!(xs_strict.len(), 1);
+    }
+
+    #[test]
+    fn test_code_block_preserves_leading_indentation() {
+        let md = "```rust\nfn main() {\n    let x = 1;\n}\n```";
+        let doc = parse_markdown(md);
+        let mut fonts = FontSystem::new();
+        let mut theme = ThemeConfig::default();
+        theme.show_page_numbers = false;
+        let layout = layout_document(&doc, &theme, &mut fonts);
+
+        let mut rows: Vec<(f32, f32)> = Vec::new();
+        for p in &layout.pages[0].primitives {
+            if let LayoutPrimitive::Glyph { x, baseline_y, .. } = *p {
+                if !rows.iter().any(|(ry, _)| (ry - baseline_y).abs() < 1.0) {
+                    rows.push((baseline_y, x));
+                }
+            }
+        }
+        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        // Row 0: "rust" lang header, Row 1: "fn main() {", Row 2: "    let x = 1;", Row 3: "}"
+        assert_eq!(rows.len(), 4);
+        assert!(rows[2].1 > rows[1].1 + 5.0, "indented line in code block must stay indented");
     }
 }

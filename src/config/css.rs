@@ -27,6 +27,7 @@ body {{
   font-family: "{body_font}";
   font-size: {base_size:.1}pt;
   line-height: {line_height:.2};
+  tab-size: {tab_size};
   color: {text_color};
   background-color: {page_bg};
 }}
@@ -123,6 +124,7 @@ th {{
         body_font = theme.body_font,
         base_size = theme.base_font_size,
         line_height = theme.line_height,
+        tab_size = theme.tab_size.clamp(1, 16),
         text_color = hex(theme.text_color),
         page_bg = hex(theme.page_background),
         fm_display = fm_display,
@@ -315,6 +317,13 @@ fn apply_declaration(sel: &str, prop: &str, val: &str, theme: &mut ThemeConfig) 
             "line-height" => {
                 if let Ok(v) = val.trim().parse::<f32>() {
                     theme.line_height = v.clamp(1.0, 3.0);
+                    return true;
+                }
+                false
+            }
+            "tab-size" | "-moz-tab-size" => {
+                if let Ok(v) = val.trim().parse::<u8>() {
+                    theme.tab_size = v.clamp(1, 16);
                     return true;
                 }
                 false
