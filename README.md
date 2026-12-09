@@ -7,7 +7,7 @@ WebView やブラウザ、LaTeX などの外部ツールを使わず、単体で
 
 ## 特徴
 
-- **単体で動く**: Windows は `.exe` 1つ、Linux は Flatpak またはネイティブバイナリでそのまま動きます。
+- **単体で動く**: Windows は `.exe` 1つ、Linux は AppImage / Flatpak またはネイティブバイナリでそのまま動きます。
 - **プレビューそのままの PDF**: 画面プレビューと PDF 出力で同じレイアウト結果を描画しています。
 - **テキスト選択・検索できる PDF**: ベクター描画の見た目を保ったまま、文字選択・コピー・検索に対応しています。
 - **クリックできる目次としおり**: 自動目次・`[TOC]`・PDF しおり（ブックマーク）から各見出しへジャンプできます。
@@ -22,6 +22,15 @@ WebView やブラウザ、LaTeX などの外部ツールを使わず、単体で
 ### Windows (64-bit)
 - `Marupo.exe` — 軽量版（インストール済みのシステムフォントを使用）
 - `Marupo-bundled-fonts.exe` — フォント内包版（フォント未導入の環境でもそのまま同じ表示）
+
+### Linux (AppImage / x86_64・インストール不要)
+- `Marupo-x86_64.AppImage` — 軽量版
+- `Marupo-bundled-fonts-x86_64.AppImage` — フォント内包版
+
+```bash
+chmod +x Marupo-bundled-fonts-x86_64.AppImage
+./Marupo-bundled-fonts-x86_64.AppImage
+```
 
 ### Linux (Flatpak / x86_64)
 - `Marupo.flatpak` — 軽量版
@@ -76,6 +85,7 @@ cargo build --release --locked --features bundled-fonts
 
 Linux 向けのパッケージ作成スクリプトは `packaging/` にあります。
 
+- AppImage: `./packaging/appimage/build-appimage.sh`（内包版は `--bundled-fonts` を指定）
 - Flatpak: `./packaging/flatpak/build-flatpak.sh`
 - ローカルインストール (`~/.local`): `./packaging/linux/install.sh`
 
