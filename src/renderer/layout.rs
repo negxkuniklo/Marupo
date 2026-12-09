@@ -59,12 +59,27 @@ pub struct HeadingEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct TextGlyph {
+    pub ch: char,
+    pub x: f32,
+    pub width_pt: f32,
+    pub size_pt: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextLine {
+    pub baseline_y: f32,
+    pub glyphs: Vec<TextGlyph>,
+}
+
+#[derive(Debug, Clone)]
 pub struct PageLayout {
     pub width_pt: f32,
     pub height_pt: f32,
     pub background: [u8; 3],
     pub primitives: Vec<LayoutPrimitive>,
     pub links: Vec<LinkAnnotation>,
+    pub text_lines: Vec<TextLine>,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +155,7 @@ fn run_layout_pass(
             background: theme.page_background,
             primitives: Vec::new(),
             links: Vec::new(),
+            text_lines: Vec::new(),
         }],
         cursor_y: margin_top,
         headings: Vec::new(),
@@ -351,11 +367,21 @@ struct WrappedLine {
 }
 
 #[derive(Clone)]
+struct MathTextGlyph {
+    ch: char,
+    x: f32,
+    baseline_y: f32,
+    width_pt: f32,
+    size_pt: f32,
+}
+
+#[derive(Clone)]
 struct MathBox {
     width: f32,
     ascent: f32,
     descent: f32,
     primitives: Vec<LayoutPrimitive>,
+    text_glyphs: Vec<MathTextGlyph>,
 }
 
 impl<'a> LayoutContext<'a> {
@@ -378,6 +404,7 @@ impl<'a> LayoutContext<'a> {
             background: self.theme.page_background,
             primitives: Vec::new(),
             links: Vec::new(),
+            text_lines: Vec::new(),
         });
         self.cursor_y = self.margin_top;
     }
@@ -1819,15 +1846,16 @@ impl<'a> LayoutContext<'a> {
             cx += aw;
         }
 
-        // Pass 2: Draw glyphs, underlines, strikethroughs, math boxes, and link annotations
+        // Pass 2: Draw glyphs, underlines, strikethroughs, math boxes, link annotations, and searchable text layer
         cx = start_x;
+        let mut line_text_glyphs: Vec<TextGlyph> = Vec::with_capacity(line.atoms.len());
         for atom in &line.atoms {
             match atom {
                 InlineAtom::Char {
+                    ch,
                     glyph_id,
                     width_pt,
                     style,
-                    ..
                 } => {
                     if *glyph_id != 0 {
                         self.push_prim(LayoutPrimitive::Glyph {
@@ -1839,6 +1867,14 @@ impl<'a> LayoutContext<'a> {
                             color: style.color,
                             stroke_boost: style.stroke_boost,
                             slant: style.slant,
+                        });
+                    }
+                    if *width_pt > 0.0 {
+                        line_text_glyphs.push(TextGlyph {
+                            ch: *ch,
+                            x: cx,
+                            width_pt: *width_pt,
+                            size_pt: style.size_pt,
                         });
                     }
                     if style.underline {
@@ -1875,11 +1911,24 @@ impl<'a> LayoutContext<'a> {
                     cx += *width_pt;
                 }
                 InlineAtom::Math { mbox } => {
+                    // Flush surrounding text before math so reading order stays clean
+                    if !line_text_glyphs.is_empty() {
+                        self.current_page().text_lines.push(TextLine {
+                            baseline_y,
+                            glyphs: std::mem::take(&mut line_text_glyphs),
+                        });
+                    }
                     self.emit_math_box(mbox, cx, baseline_y);
                     cx += mbox.width;
                 }
                 InlineAtom::ForcedBreak => {}
             }
+        }
+        if !line_text_glyphs.is_empty() {
+            self.current_page().text_lines.push(TextLine {
+                baseline_y,
+                glyphs: line_text_glyphs,
+            });
         }
     }
 
@@ -1944,6 +1993,30 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
+
+        // Emit math glyphs into the searchable text layer grouped by baseline
+        for tg in &mbox.text_glyphs {
+            if tg.width_pt <= 0.0 {
+                continue;
+            }
+            let abs_y = baseline_y + tg.baseline_y;
+            let glyph = TextGlyph {
+                ch: tg.ch,
+                x: offset_x + tg.x,
+                width_pt: tg.width_pt,
+                size_pt: tg.size_pt,
+            };
+            if let Some(last) = page.text_lines.last_mut() {
+                if (last.baseline_y - abs_y).abs() < 0.5 {
+                    last.glyphs.push(glyph);
+                    continue;
+                }
+            }
+            page.text_lines.push(TextLine {
+                baseline_y: abs_y,
+                glyphs: vec![glyph],
+            });
+        }
     }
 
     /// Recursively lays out a MathNode in local coordinates where (0, 0) is the left baseline point.
@@ -1951,6 +2024,7 @@ impl<'a> LayoutContext<'a> {
         match node {
             MathNode::Row(children) => {
                 let mut primitives = Vec::new();
+                let mut text_glyphs = Vec::new();
                 let mut cur_x = 0.0f32;
                 let mut max_ascent = size_pt * 0.78;
                 let mut max_descent = size_pt * 0.22;
@@ -1962,6 +2036,10 @@ impl<'a> LayoutContext<'a> {
                     for p in cbox.primitives {
                         primitives.push(shift_primitive(p, cur_x, 0.0));
                     }
+                    for mut tg in cbox.text_glyphs {
+                        tg.x += cur_x;
+                        text_glyphs.push(tg);
+                    }
                     cur_x += cbox.width;
                 }
 
@@ -1970,12 +2048,14 @@ impl<'a> LayoutContext<'a> {
                     ascent: max_ascent,
                     descent: max_descent,
                     primitives,
+                    text_glyphs,
                 }
             }
             MathNode::Text(s) | MathNode::Operator(s) => {
                 let is_op = matches!(node, MathNode::Operator(_));
                 let mut cur_x = 0.0f32;
                 let mut primitives = Vec::new();
+                let mut text_glyphs = Vec::new();
 
                 for ch in s.chars() {
                     let g = self.fonts.resolve_char(self.rf.body, ch);
@@ -1997,6 +2077,15 @@ impl<'a> LayoutContext<'a> {
                             slant,
                         });
                     }
+                    if w > 0.0 {
+                        text_glyphs.push(MathTextGlyph {
+                            ch,
+                            x: cur_x,
+                            baseline_y: 0.0,
+                            width_pt: w,
+                            size_pt,
+                        });
+                    }
                     cur_x += w;
                 }
 
@@ -2005,6 +2094,7 @@ impl<'a> LayoutContext<'a> {
                     ascent: size_pt * 0.80,
                     descent: size_pt * 0.22,
                     primitives,
+                    text_glyphs,
                 }
             }
             MathNode::Frac(num, den) => {
@@ -2019,13 +2109,24 @@ impl<'a> LayoutContext<'a> {
                 let den_baseline_y = axis_y + 2.5 + dbox.ascent;
 
                 let mut primitives = Vec::new();
+                let mut text_glyphs = Vec::new();
                 let num_x = (bar_w - nbox.width) * 0.5;
                 for p in nbox.primitives {
                     primitives.push(shift_primitive(p, num_x, num_baseline_y));
                 }
+                for mut tg in nbox.text_glyphs {
+                    tg.x += num_x;
+                    tg.baseline_y += num_baseline_y;
+                    text_glyphs.push(tg);
+                }
                 let den_x = (bar_w - dbox.width) * 0.5;
                 for p in dbox.primitives {
                     primitives.push(shift_primitive(p, den_x, den_baseline_y));
+                }
+                for mut tg in dbox.text_glyphs {
+                    tg.x += den_x;
+                    tg.baseline_y += den_baseline_y;
+                    text_glyphs.push(tg);
                 }
                 primitives.push(LayoutPrimitive::Line {
                     x1: 1.0,
@@ -2044,6 +2145,7 @@ impl<'a> LayoutContext<'a> {
                     ascent,
                     descent,
                     primitives,
+                    text_glyphs,
                 }
             }
             MathNode::Sqrt(inner) => {
@@ -2055,6 +2157,7 @@ impl<'a> LayoutContext<'a> {
                 let stroke_w = (size_pt * 0.068).max(0.7);
 
                 let mut primitives = Vec::new();
+                let mut text_glyphs = Vec::new();
                 // Radical symbol lines
                 primitives.push(LayoutPrimitive::Line {
                     x1: 0.5,
@@ -2082,8 +2185,19 @@ impl<'a> LayoutContext<'a> {
                     width: stroke_w,
                 });
 
+                text_glyphs.push(MathTextGlyph {
+                    ch: '√',
+                    x: 0.5,
+                    baseline_y: 0.0,
+                    width_pt: hook_w,
+                    size_pt,
+                });
                 for p in ibox.primitives {
                     primitives.push(shift_primitive(p, hook_w + 1.5, 0.0));
+                }
+                for mut tg in ibox.text_glyphs {
+                    tg.x += hook_w + 1.5;
+                    text_glyphs.push(tg);
                 }
 
                 MathBox {
@@ -2091,12 +2205,14 @@ impl<'a> LayoutContext<'a> {
                     ascent: ibox.ascent + top_pad + 1.5,
                     descent: ibox.descent.max(bottom_y),
                     primitives,
+                    text_glyphs,
                 }
             }
             MathNode::SupSub { base, sup, sub } => {
                 let bbox = self.layout_math_node(base, size_pt, color);
                 let script_size = (size_pt * 0.68).max(5.5);
                 let mut primitives = bbox.primitives;
+                let mut text_glyphs = bbox.text_glyphs;
                 let mut script_w = 0.0f32;
                 let mut ascent = bbox.ascent;
                 let mut descent = bbox.descent;
@@ -2109,6 +2225,11 @@ impl<'a> LayoutContext<'a> {
                     for p in sup_box.primitives {
                         primitives.push(shift_primitive(p, bbox.width + 0.8, sup_y));
                     }
+                    for mut tg in sup_box.text_glyphs {
+                        tg.x += bbox.width + 0.8;
+                        tg.baseline_y += sup_y;
+                        text_glyphs.push(tg);
+                    }
                 }
                 if let Some(sub_node) = sub {
                     let sub_box = self.layout_math_node(sub_node, script_size, color);
@@ -2118,6 +2239,11 @@ impl<'a> LayoutContext<'a> {
                     for p in sub_box.primitives {
                         primitives.push(shift_primitive(p, bbox.width + 0.8, sub_y));
                     }
+                    for mut tg in sub_box.text_glyphs {
+                        tg.x += bbox.width + 0.8;
+                        tg.baseline_y += sub_y;
+                        text_glyphs.push(tg);
+                    }
                 }
 
                 MathBox {
@@ -2125,6 +2251,7 @@ impl<'a> LayoutContext<'a> {
                     ascent,
                     descent,
                     primitives,
+                    text_glyphs,
                 }
             }
         }

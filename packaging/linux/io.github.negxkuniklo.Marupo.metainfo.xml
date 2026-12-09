@@ -36,6 +36,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.3.0" date="2026-12-09">
+      <description>
+        <p>Added searchable and selectable invisible text layer (Type0 CIDFont + ToUnicode CMap) to exported PDFs while preserving exact vector glyph rendering, and refreshed documentation.</p>
+      </description>
+    </release>
     <release version="0.2.4" date="2026-12-09">
       <description>
         <p>Fixed Japanese comma-adjacent bold/italic parsing and cross-span highlight syntax (==...==), and added clickable internal GoTo link annotations to PDF tables of contents (both auto TOC and [TOC]).</p>
