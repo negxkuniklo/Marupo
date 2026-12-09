@@ -397,6 +397,7 @@ impl AstBuilder {
             TagEnd::Link => self.flags.link_url = None,
             TagEnd::Paragraph => {
                 if let Some(Container::Paragraph { spans }) = self.stack.pop() {
+                    let spans = resolve_highlights(spans);
                     if spans.is_empty() {
                         return;
                     }
@@ -445,6 +446,7 @@ impl AstBuilder {
             }
             TagEnd::Heading(_) => {
                 if let Some(Container::Heading { level, spans }) = self.stack.pop() {
+                    let spans = resolve_highlights(spans);
                     let plain_text: String = spans.iter().map(|s| s.plain_text()).collect();
                     self.push_block(DocBlock::Heading {
                         level,
@@ -483,6 +485,7 @@ impl AstBuilder {
                     sub_blocks,
                 }) = self.stack.pop()
                 {
+                    let spans = resolve_highlights(spans);
                     if let Some(Container::List { items, .. }) = self.stack.last_mut() {
                         items.push(ListItem {
                             checked,
@@ -499,6 +502,7 @@ impl AstBuilder {
             }
             TagEnd::TableCell => {
                 if let Some(Container::TableCell { spans }) = self.stack.pop() {
+                    let spans = resolve_highlights(spans);
                     if let Some(Container::Table { current_row, .. }) = self.stack.last_mut() {
                         current_row.push(spans);
                     }
@@ -546,6 +550,7 @@ impl AstBuilder {
             }
             TagEnd::FootnoteDefinition => {
                 if let Some(Container::FootnoteDefinition { label, spans }) = self.stack.pop() {
+                    let spans = resolve_highlights(spans);
                     let number = self.get_or_assign_footnote(&label);
                     self.footnotes.push(FootnoteDef {
                         label,
@@ -569,44 +574,10 @@ impl AstBuilder {
             return;
         }
 
-        // Parse `==highlight==` inline syntax inside normal text
-        let mut rest = cleaned.as_str();
-        while let Some(start_idx) = rest.find("==") {
-            let before = &rest[..start_idx];
-            if !before.is_empty() {
-                self.push_inline(InlineSpan::Text {
-                    text: before.to_string(),
-                    flags: self.flags.clone(),
-                });
-            }
-            let after_open = &rest[start_idx + 2..];
-            if let Some(end_idx) = after_open.find("==") {
-                let highlighted = &after_open[..end_idx];
-                if !highlighted.is_empty() {
-                    let mut hl_flags = self.flags.clone();
-                    hl_flags.highlight = true;
-                    self.push_inline(InlineSpan::Text {
-                        text: highlighted.to_string(),
-                        flags: hl_flags,
-                    });
-                }
-                rest = &after_open[end_idx + 2..];
-            } else {
-                // Unclosed `==`, treat as normal text
-                self.push_inline(InlineSpan::Text {
-                    text: rest[start_idx..].to_string(),
-                    flags: self.flags.clone(),
-                });
-                return;
-            }
-        }
-
-        if !rest.is_empty() {
-            self.push_inline(InlineSpan::Text {
-                text: rest.to_string(),
-                flags: self.flags.clone(),
-            });
-        }
+        self.push_inline(InlineSpan::Text {
+            text: cleaned,
+            flags: self.flags.clone(),
+        });
     }
 
     fn handle_html_fragment(&mut self, raw: &str) {
@@ -640,6 +611,7 @@ impl AstBuilder {
 
         if matches!(self.stack.last(), Some(Container::Paragraph { .. })) {
             if let Some(Container::Paragraph { spans }) = self.stack.pop() {
+                let spans = resolve_highlights(spans);
                 let has_content = spans
                     .iter()
                     .any(|s| !s.plain_text().trim().is_empty());
@@ -700,6 +672,91 @@ impl AstBuilder {
             _ => self.root_blocks.push(block),
         }
     }
+}
+
+fn resolve_highlights(spans: Vec<InlineSpan>) -> Vec<InlineSpan> {
+    enum Token {
+        Span(InlineSpan),
+        Delim(InlineFlags),
+    }
+
+    let mut tokens: Vec<Token> = Vec::with_capacity(spans.len());
+    let mut delim_count = 0usize;
+
+    for span in spans {
+        match span {
+            InlineSpan::Text { text, flags } if text.contains("==") => {
+                let mut rest = text.as_str();
+                while let Some(idx) = rest.find("==") {
+                    if idx > 0 {
+                        tokens.push(Token::Span(InlineSpan::Text {
+                            text: rest[..idx].to_string(),
+                            flags: flags.clone(),
+                        }));
+                    }
+                    tokens.push(Token::Delim(flags.clone()));
+                    delim_count += 1;
+                    rest = &rest[idx + 2..];
+                }
+                if !rest.is_empty() {
+                    tokens.push(Token::Span(InlineSpan::Text {
+                        text: rest.to_string(),
+                        flags,
+                    }));
+                }
+            }
+            other => tokens.push(Token::Span(other)),
+        }
+    }
+
+    if delim_count < 2 {
+        let mut out = Vec::with_capacity(tokens.len());
+        for tok in tokens {
+            match tok {
+                Token::Span(s) => out.push(s),
+                Token::Delim(flags) => out.push(InlineSpan::Text {
+                    text: "==".to_string(),
+                    flags,
+                }),
+            }
+        }
+        return out;
+    }
+
+    let mut remaining_delims = delim_count;
+    let mut in_highlight = false;
+    let mut out: Vec<InlineSpan> = Vec::with_capacity(tokens.len());
+
+    for tok in tokens {
+        match tok {
+            Token::Delim(flags) => {
+                remaining_delims -= 1;
+                if in_highlight {
+                    in_highlight = false;
+                } else if remaining_delims >= 1 {
+                    in_highlight = true;
+                } else {
+                    out.push(InlineSpan::Text {
+                        text: "==".to_string(),
+                        flags,
+                    });
+                }
+            }
+            Token::Span(mut span) => {
+                if in_highlight {
+                    match &mut span {
+                        InlineSpan::Text { flags, .. } | InlineSpan::InlineCode { flags, .. } => {
+                            flags.highlight = true;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(span);
+            }
+        }
+    }
+
+    out
 }
 
 fn convert_blockquote_or_callout(mut blocks: Vec<DocBlock>) -> DocBlock {
@@ -1551,43 +1608,46 @@ fn preprocess_cjk_emphasis(input: &str) -> (String, Option<char>) {
 }
 
 fn preprocess_cjk_emphasis_line(line: &str, sentinel: char, out: &mut String) -> bool {
+    struct DelimRun {
+        ch: char,
+        start: usize,
+        len: usize,
+        rem: usize,
+        nat_open: bool,
+        nat_close: bool,
+        needs_open_fix: bool,
+        needs_close_fix: bool,
+        used_as_open: bool,
+        used_as_close: bool,
+    }
+
     let chars: Vec<char> = line.chars().collect();
     let len = chars.len();
+    let mut runs: Vec<DelimRun> = Vec::new();
     let mut i = 0;
-    let mut inserted = false;
 
+    // Pass 1: Collect candidate emphasis delimiter runs while skipping escapes, code, math, HTML, and link destinations
     while i < len {
         let ch = chars[i];
 
-        // 1. Backslash escape
         if ch == '\\' && i + 1 < len {
-            out.push(ch);
-            out.push(chars[i + 1]);
             i += 2;
             continue;
         }
 
-        // 2. Inline code span (`...`)
         if ch == '`' {
             let mut ticks = 0;
             while i + ticks < len && chars[i + ticks] == '`' {
                 ticks += 1;
             }
             if let Some(close_pos) = find_closing_ticks(&chars, i + ticks, ticks) {
-                for &c in &chars[i..close_pos + ticks] {
-                    out.push(c);
-                }
                 i = close_pos + ticks;
                 continue;
-            }
-            for _ in 0..ticks {
-                out.push('`');
             }
             i += ticks;
             continue;
         }
 
-        // 3. Inline / display math ($...$ or $$...$$)
         if ch == '$' {
             let delim_len = if i + 1 < len && chars[i + 1] == '$' {
                 2
@@ -1595,45 +1655,30 @@ fn preprocess_cjk_emphasis_line(line: &str, sentinel: char, out: &mut String) ->
                 1
             };
             if let Some(close_pos) = find_closing_dollars(&chars, i + delim_len, delim_len) {
-                for &c in &chars[i..close_pos + delim_len] {
-                    out.push(c);
-                }
                 i = close_pos + delim_len;
                 continue;
-            }
-            for _ in 0..delim_len {
-                out.push('$');
             }
             i += delim_len;
             continue;
         }
 
-        // 4. HTML tag (<tag ...> or </tag> or <!-- ... -->)
         if ch == '<'
             && i + 1 < len
             && (chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '/' || chars[i + 1] == '!')
         {
             if let Some(end_gt) = find_html_tag_end(&chars, i) {
-                for &c in &chars[i..=end_gt] {
-                    out.push(c);
-                }
                 i = end_gt + 1;
                 continue;
             }
         }
 
-        // 5. Markdown link destination ](...)
         if ch == ']' && i + 1 < len && chars[i + 1] == '(' {
             if let Some(close_paren) = find_closing_paren(&chars, i + 2) {
-                for &c in &chars[i..=close_paren] {
-                    out.push(c);
-                }
                 i = close_paren + 1;
                 continue;
             }
         }
 
-        // 6. Emphasis delimiters: `*`, `**`, `***`, or `~~`
         if ch == '*' || ch == '~' {
             let mut run = 0;
             while i + run < len && chars[i + run] == ch {
@@ -1648,46 +1693,137 @@ fn preprocess_cjk_emphasis_line(line: &str, sentinel: char, out: &mut String) ->
                     None
                 };
 
-                let prev_is_word = prev.is_some_and(|p| {
-                    !p.is_whitespace() && !is_commonmark_punct_or_symbol(p)
-                });
-                let next_is_punct = next.is_some_and(|n| {
-                    n != ch && is_commonmark_punct_or_symbol(n)
-                });
-                let prev_is_punct = prev.is_some_and(|p| {
-                    p != ch && is_commonmark_punct_or_symbol(p)
-                });
-                let next_is_word = next.is_some_and(|n| {
-                    !n.is_whitespace() && !is_commonmark_punct_or_symbol(n)
-                });
+                let prev_is_ws = prev.map_or(true, |p| p.is_whitespace());
+                let next_is_ws = next.map_or(true, |n| n.is_whitespace());
+                let prev_is_punct =
+                    prev.is_some_and(|p| p != ch && is_commonmark_punct_or_symbol(p));
+                let next_is_punct =
+                    next.is_some_and(|n| n != ch && is_commonmark_punct_or_symbol(n));
+                let prev_is_word = !prev_is_ws && !prev_is_punct && prev != Some(ch);
+                let next_is_word = !next_is_ws && !next_is_punct && next != Some(ch);
 
-                if prev_is_word && next_is_punct {
-                    out.push(sentinel);
-                    inserted = true;
-                }
-                for _ in 0..run {
-                    out.push(ch);
-                }
-                if prev_is_punct && next_is_word {
-                    out.push(sentinel);
-                    inserted = true;
-                }
-                i += run;
-                continue;
-            }
+                let nat_open = !next_is_ws && (!next_is_punct || prev_is_ws || prev_is_punct);
+                let nat_close = !prev_is_ws && (!prev_is_punct || next_is_ws || next_is_punct);
+                let needs_open_fix = !next_is_ws && next_is_punct && prev_is_word;
+                let needs_close_fix = !prev_is_ws && prev_is_punct && next_is_word;
 
-            for _ in 0..run {
-                out.push(ch);
+                if nat_open || nat_close || needs_open_fix || needs_close_fix {
+                    runs.push(DelimRun {
+                        ch,
+                        start: i,
+                        len: run,
+                        rem: run,
+                        nat_open,
+                        nat_close,
+                        needs_open_fix,
+                        needs_close_fix,
+                        used_as_open: false,
+                        used_as_close: false,
+                    });
+                }
             }
             i += run;
             continue;
         }
 
-        out.push(ch);
         i += 1;
     }
 
-    inserted
+    if runs.is_empty() {
+        out.push_str(line);
+        return false;
+    }
+
+    // Pass 2: Pair delimiters with a CommonMark-compatible stack to determine actual opener/closer roles
+    let mut open_stack: Vec<usize> = Vec::new();
+    for idx in 0..runs.len() {
+        let can_close = runs[idx].nat_close || runs[idx].needs_close_fix;
+        if can_close {
+            while runs[idx].rem > 0 {
+                let closer_ch = runs[idx].ch;
+                let closer_len = runs[idx].len;
+                let closer_both = (runs[idx].nat_open || runs[idx].needs_open_fix) && can_close;
+
+                let pos = open_stack.iter().rposition(|&oi| {
+                    let opener = &runs[oi];
+                    if opener.ch != closer_ch || opener.rem == 0 {
+                        return false;
+                    }
+                    if closer_ch == '~' && opener.len != closer_len {
+                        return false;
+                    }
+                    let opener_both = (opener.nat_open || opener.needs_open_fix)
+                        && (opener.nat_close || opener.needs_close_fix);
+                    if (opener_both || closer_both)
+                        && (opener.len + closer_len) % 3 == 0
+                        && !(opener.len % 3 == 0 && closer_len % 3 == 0)
+                    {
+                        return false;
+                    }
+                    true
+                });
+
+                let Some(stack_pos) = pos else {
+                    break;
+                };
+                let oi = open_stack[stack_pos];
+                let consume = if runs[oi].rem >= 2 && runs[idx].rem >= 2 {
+                    2
+                } else {
+                    1
+                };
+                runs[oi].rem -= consume;
+                runs[oi].used_as_open = true;
+                runs[idx].rem -= consume;
+                runs[idx].used_as_close = true;
+
+                open_stack.truncate(stack_pos + 1);
+                if runs[oi].rem == 0 {
+                    open_stack.pop();
+                }
+            }
+        }
+
+        let can_open = runs[idx].nat_open || runs[idx].needs_open_fix;
+        if runs[idx].rem > 0 && can_open {
+            open_stack.push(idx);
+        }
+    }
+
+    // Pass 3: Emit line, inserting sentinel ONLY where a matched opener/closer actually needs flanking help
+    let mut inserted = false;
+    let mut cursor = 0usize;
+    for r in &runs {
+        let insert_before = r.used_as_open && !r.used_as_close && r.needs_open_fix;
+        let insert_after = r.used_as_close && !r.used_as_open && r.needs_close_fix;
+        if !insert_before && !insert_after {
+            continue;
+        }
+        for &c in &chars[cursor..r.start] {
+            out.push(c);
+        }
+        if insert_before {
+            out.push(sentinel);
+            inserted = true;
+        }
+        for &c in &chars[r.start..r.start + r.len] {
+            out.push(c);
+        }
+        if insert_after {
+            out.push(sentinel);
+            inserted = true;
+        }
+        cursor = r.start + r.len;
+    }
+
+    if !inserted {
+        out.push_str(line);
+        return false;
+    }
+    for &c in &chars[cursor..] {
+        out.push(c);
+    }
+    true
 }
 
 fn find_closing_ticks(chars: &[char], start: usize, ticks: usize) -> Option<usize> {
@@ -1975,5 +2111,83 @@ mod tests {
             panic!("expected paragraph inside blockquote");
         };
         assert_eq!(collect_all_text(q_spans), "引用1行目 \t引用内のタブ行");
+    }
+
+    #[test]
+    fn test_japanese_comma_adjacent_emphasis_and_cross_span_highlight() {
+        // Exact reported cases from DEFAULT_SAMPLE_MD
+        let doc1 = parse_markdown("依存せず、**100%純粋なRustコード**のみで");
+        let DocBlock::Paragraph(s1) = &doc1.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(collect_bold_texts(s1), vec!["100%純粋なRustコード"]);
+        assert_eq!(collect_all_text(s1), "依存せず、100%純粋なRustコードのみで");
+
+        let doc2 = parse_markdown(
+            "左側の設定パネルから、**システム内フォントの切り替え**や**太字強調の色・サイズ倍率**、*斜体スタイル*、さらに ==ハイライト（マーカー）の色と大きさ== をリアルタイムに変更できます。",
+        );
+        let DocBlock::Paragraph(s2) = &doc2.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            collect_bold_texts(s2),
+            vec!["システム内フォントの切り替え", "太字強調の色・サイズ倍率"]
+        );
+        let italics: Vec<String> = s2
+            .iter()
+            .filter_map(|s| match s {
+                InlineSpan::Text { text, flags } if flags.italic && !flags.bold => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(italics, vec!["斜体スタイル"]);
+        let all2 = collect_all_text(s2);
+        assert!(!all2.contains('*'));
+        assert!(!all2.contains("=="));
+
+        // Highlight wrapping inline code (`- ==ハイライト (`==Highlight==`)==: ...`)
+        let doc3 = parse_markdown("- ==ハイライト (`==Highlight==`)==: 蛍光ペン風の背景マーカー");
+        let DocBlock::List { items, .. } = &doc3.blocks[0] else {
+            panic!("expected list");
+        };
+        let spans3 = &items[0].spans;
+        assert!(spans3.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, flags } if text == "ハイライト (" && flags.highlight
+        )));
+        assert!(spans3.iter().any(|s| matches!(
+            s,
+            InlineSpan::InlineCode { code, flags } if code == "==Highlight==" && flags.highlight
+        )));
+        assert!(spans3.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, flags } if text == ")" && flags.highlight
+        )));
+        assert!(spans3.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, flags } if text == ": 蛍光ペン風の背景マーカー" && !flags.highlight
+        )));
+
+        // Highlight wrapping bold text
+        let doc4 = parse_markdown("前==**強調**と通常==後");
+        let DocBlock::Paragraph(s4) = &doc4.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(s4.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, flags } if text == "強調" && flags.bold && flags.highlight
+        )));
+        assert!(s4.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, flags } if text == "と通常" && !flags.bold && flags.highlight
+        )));
+        assert_eq!(collect_all_text(s4), "前強調と通常後");
+
+        // Unclosed `==` must stay literal
+        let doc5 = parse_markdown("x == y の比較");
+        let DocBlock::Paragraph(s5) = &doc5.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(collect_all_text(s5), "x == y の比較");
     }
 }

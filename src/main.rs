@@ -144,6 +144,12 @@ mod tests {
         assert!(html.contains("<!DOCTYPE html>"));
         assert!(html.contains("class=\"page-sheet\""));
         assert!(html.contains("class=\"math-frac\""));
+        // Verify emphasis & highlight in DEFAULT_SAMPLE_MD render properly without raw markers leaking
+        assert!(html.contains("<strong>100%純粋なRustコード</strong>"));
+        assert!(html.contains("<strong>システム内フォントの切り替え</strong>"));
+        assert!(html.contains("<strong>太字強調の色・サイズ倍率</strong>"));
+        assert!(html.contains("<em>斜体スタイル</em>"));
+        assert!(html.contains("<mark>ハイライト (</mark><mark><code class=\"inline-code\">==Highlight==</code></mark><mark>)</mark>"));
 
         let mut fonts = renderer::FontSystem::new();
         assert!(!fonts.families().is_empty());
@@ -174,5 +180,46 @@ mod tests {
         let mut fonts = renderer::FontSystem::new();
         let layout = renderer::layout_document(&parsed, &theme, &mut fonts);
         assert_eq!(layout.pages.len(), 2);
+    }
+
+    #[test]
+    fn test_pdf_toc_internal_goto_links() {
+        let md = "# 第1章\n\n本文1\n\n<div style=\"page-break-before:always\"></div>\n\n## 第2章\n\n本文2";
+        let parsed = markdown::parse_markdown(md);
+        let mut theme = config::ThemeConfig::default();
+        theme.show_toc = true;
+
+        let mut fonts = renderer::FontSystem::new();
+        let layout = renderer::layout_document(&parsed, &theme, &mut fonts);
+        assert_eq!(layout.pages.len(), 2);
+
+        let toc_links: Vec<_> = layout.pages[0]
+            .links
+            .iter()
+            .filter_map(|l| match l.target {
+                renderer::LinkTarget::Internal { page_index, y_pt } => Some((page_index, y_pt)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(toc_links.len(), 2);
+        assert_eq!(toc_links[0].0, 0);
+        assert_eq!(toc_links[1].0, 1);
+
+        let pdf_bytes = renderer::export_pdf_bytes(&layout, &fonts);
+        let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_text.contains("/Subtype /Link"));
+        assert!(pdf_text.contains("/S /GoTo"));
+
+        // Explicit [TOC] placeholder should also render clickable TOC links
+        let md_explicit = "[TOC]\n\n# 見出しA\n\n<div style=\"page-break-before:always\"></div>\n\n## 見出しB";
+        let parsed_ex = markdown::parse_markdown(md_explicit);
+        let theme_ex = config::ThemeConfig::default();
+        let layout_ex = renderer::layout_document(&parsed_ex, &theme_ex, &mut fonts);
+        let ex_links: Vec<_> = layout_ex.pages[0]
+            .links
+            .iter()
+            .filter(|l| matches!(l.target, renderer::LinkTarget::Internal { .. }))
+            .collect();
+        assert_eq!(ex_links.len(), 2);
     }
 }

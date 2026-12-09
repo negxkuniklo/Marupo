@@ -1,5 +1,5 @@
 use crate::renderer::fonts::{FontSystem, LoadedFontId, PathCmd};
-use crate::renderer::layout::{DocumentLayout, LayoutPrimitive, PageLayout};
+use crate::renderer::layout::{DocumentLayout, LayoutPrimitive, LinkTarget, PageLayout};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use pdf_writer::types::{
     ActionType, AnnotationType, BorderType, LineCapStyle, LineJoinStyle, ProcSet,
@@ -109,7 +109,7 @@ pub fn export_pdf_bytes(layout: &DocumentLayout, fonts: &FontSystem) -> Vec<u8> 
             stream.filter(Filter::FlateDecode);
         }
 
-        // Link annotations
+        // Link annotations (external URLs & internal TOC/heading GoTo links)
         for (l_idx, link) in page.links.iter().enumerate() {
             let aid = annot_ids[l_idx];
             let y1 = page.height_pt - (link.y + link.h);
@@ -118,11 +118,33 @@ pub fn export_pdf_bytes(layout: &DocumentLayout, fonts: &FontSystem) -> Vec<u8> 
             annot.subtype(AnnotationType::Link);
             annot.rect(PdfRect::new(link.x, y1, link.x + link.w, y2));
             annot.border(0.0, 0.0, 0.0, None);
-            annot. border_style().width(0.0).style(BorderType::Solid);
-            annot
-                .action()
-                .action_type(ActionType::Uri)
-                .uri(Str(link.url.as_bytes()));
+            annot.border_style().width(0.0).style(BorderType::Solid);
+            match &link.target {
+                LinkTarget::Url(url) => {
+                    annot
+                        .action()
+                        .action_type(ActionType::Uri)
+                        .uri(Str(url.as_bytes()));
+                }
+                LinkTarget::Internal { page_index, y_pt } => {
+                    let target_page_id = page_ids
+                        .get(*page_index)
+                        .copied()
+                        .unwrap_or(page_ids[0]);
+                    let target_page_h = layout
+                        .pages
+                        .get(*page_index)
+                        .map(|p| p.height_pt)
+                        .unwrap_or(page.height_pt);
+                    let dest_y = (target_page_h - (*y_pt - 12.0).max(0.0)).clamp(0.0, target_page_h);
+                    annot
+                        .action()
+                        .action_type(ActionType::GoTo)
+                        .destination()
+                        .page(target_page_id)
+                        .xyz(0.0, dest_y, None);
+                }
+            }
         }
 
         {

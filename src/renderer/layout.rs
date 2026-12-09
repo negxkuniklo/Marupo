@@ -35,13 +35,19 @@ pub enum LayoutPrimitive {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinkTarget {
+    Url(String),
+    Internal { page_index: usize, y_pt: f32 },
+}
+
 #[derive(Debug, Clone)]
 pub struct LinkAnnotation {
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
-    pub url: String,
+    pub target: LinkTarget,
 }
 
 #[derive(Debug, Clone)]
@@ -159,7 +165,11 @@ fn run_layout_pass(
 
     // 3. Render document body blocks
     for block in &doc.blocks {
-        ctx.layout_block(block, ctx.margin_left, ctx.content_w, 0);
+        if matches!(block, DocBlock::TocPlaceholder) {
+            ctx.layout_toc(doc);
+        } else {
+            ctx.layout_block(block, ctx.margin_left, ctx.content_w, 0);
+        }
         match block {
             DocBlock::Heading { level, .. } => {
                 ctx.prev_top_heading_level = Some(*level);
@@ -679,22 +689,22 @@ impl<'a> LayoutContext<'a> {
     }
 
     fn layout_toc(&mut self, doc: &ParsedDocument) {
-        // Collect headings from doc up to theme.max_toc_level
-        let mut toc_items: Vec<(u8, String, usize)> = Vec::new();
+        // Collect headings from doc up to theme.max_toc_level along with known target coordinates (Pass 2)
+        let mut toc_items: Vec<(u8, String, usize, Option<(usize, f32)>)> = Vec::new();
         let mut idx = 0usize;
         for b in &doc.blocks {
             if let DocBlock::Heading {
                 level, plain_text, ..
             } = b
             {
-                let page_num = self
+                let target = self
                     .known_headings
                     .get(idx)
-                    .map(|h| h.page_index + 1)
-                    .unwrap_or(1);
+                    .map(|h| (h.page_index, h.y_pt));
+                let page_num = target.map(|(p, _)| p + 1).unwrap_or(1);
                 idx += 1;
                 if *level <= self.theme.max_toc_level {
-                    toc_items.push((*level, plain_text.clone(), page_num));
+                    toc_items.push((*level, plain_text.clone(), page_num, target));
                 }
             }
         }
@@ -745,7 +755,7 @@ impl<'a> LayoutContext<'a> {
         });
         self.cursor_y += 8.0;
 
-        for (level, text, page_num) in toc_items {
+        for (level, text, page_num, target) in toc_items {
             self.ensure_space(line_h);
             let indent = (level.saturating_sub(1) as f32) * 14.0;
             let is_h1 = level == 1;
@@ -810,6 +820,18 @@ impl<'a> LayoutContext<'a> {
                     ColumnAlign::Left,
                     0.0,
                 );
+            }
+            if let Some((target_page, target_y)) = target {
+                self.push_link(LinkAnnotation {
+                    x: self.margin_left + indent,
+                    y: row_y,
+                    w: (self.content_w - indent).max(20.0),
+                    h: line_h,
+                    target: LinkTarget::Internal {
+                        page_index: target_page,
+                        y_pt: target_y,
+                    },
+                });
             }
             self.cursor_y = row_y + line_h;
         }
@@ -1847,7 +1869,7 @@ impl<'a> LayoutContext<'a> {
                             y: baseline_y - style.size_pt * 0.85,
                             w: *width_pt,
                             h: style.size_pt * 1.1,
-                            url: url.clone(),
+                            target: LinkTarget::Url(url.clone()),
                         });
                     }
                     cx += *width_pt;
